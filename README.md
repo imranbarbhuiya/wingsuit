@@ -31,7 +31,7 @@ cargo build --release
 It must run in the user's desktop session. Over SSH, register a logon task and start it:
 
 ```powershell
-schtasks /create /tn wingsuit /tr "D:\code\wingsuit\target\release\wingsuit.exe" /sc onlogon /it /rl limited /f
+schtasks /create /tn wingsuit /tr "C:\path\to\wingsuit.exe" /sc onlogon /it /rl limited /f
 schtasks /run /tn wingsuit
 ```
 
@@ -49,11 +49,11 @@ Over stdio from another machine (nothing to tunnel, the token stays on the PC):
   "mcpServers": {
     "wingsuit": {
       "command": "ssh",
-      "args": ["my-pc", "D:\\code\\wingsuit\\target\\release\\wingsuit.exe", "--stdio"]
+      "args": ["my-pc", "C:\\path\\to\\wingsuit.exe", "--stdio"]
     },
     "cua-driver": {
       "command": "ssh",
-      "args": ["my-pc", "C:\\Users\\<you>\\AppData\\Local\\Programs\\Cua\\cua-driver\\bin\\cua-driver.exe", "mcp"]
+      "args": ["my-pc", "C:\\path\\to\\cua-driver.exe", "mcp"]
     }
   }
 }

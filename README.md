@@ -1,0 +1,76 @@
+# deskboard
+
+A transparent, click-through, always-on-top board for Windows that agents drive over MCP. Use it to show the user
+rich information (markdown, images, HTML), point at things with a second cursor, highlight regions, show a status
+pill, and ask the user to pick an option before doing something irreversible.
+
+It is meant to sit next to a desktop automation driver such as [cua-driver](https://github.com/trycua/cua): the
+driver does the clicking and typing, deskboard does the showing.
+
+- Single native exe (about 0.5 MB), Win32 + DirectComposition + Direct2D/DirectWrite.
+- WebView2 is created only while an `html` box exists.
+- The window never takes focus. It is click-through everywhere except box title bars (drag, close), boxes marked
+  `interactive`, and `board_ask` prompts.
+- Hidden from screen capture by default (`WDA_EXCLUDEFROMCAPTURE`), so automation screenshots don't see it.
+  `board_screenshot` can include it.
+
+## Build and run
+
+```powershell
+cargo build --release
+.\target\release\deskboard.exe            # starts the board and the MCP server on 127.0.0.1:8765
+```
+
+It must run in the user's desktop session. Over SSH, register a logon task and start it:
+
+```powershell
+schtasks /create /tn deskboard /tr "D:\code\deskboard\target\release\deskboard.exe" /sc onlogon /it /rl limited /f
+schtasks /run /tn deskboard
+```
+
+`Ctrl+Alt+B` shows or hides the board. Logs and the access token live in `%LOCALAPPDATA%\deskboard`.
+
+Options: `--port <n>` or `DESKBOARD_PORT` (default 8765), `DESKBOARD_TOKEN` to set the token instead of the
+generated `token.txt`.
+
+## Connect an agent
+
+Over stdio from another machine (nothing to tunnel, the token stays on the PC):
+
+```json
+{
+  "mcpServers": {
+    "deskboard": {
+      "command": "ssh",
+      "args": ["win-pc", "D:\\code\\deskboard\\target\\release\\deskboard.exe", "--stdio"]
+    },
+    "cua-driver": {
+      "command": "ssh",
+      "args": ["win-pc", "C:\\Users\\<you>\\AppData\\Local\\Programs\\Cua\\cua-driver\\bin\\cua-driver.exe", "mcp"]
+    }
+  }
+}
+```
+
+On the same machine, use Streamable HTTP at `http://127.0.0.1:8765/mcp` with
+`Authorization: Bearer <token from %LOCALAPPDATA%\deskboard\token.txt>`.
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `board_show` | Show a `markdown`, `image` (base64, data URL or file path) or `html` (fragment, document or URL) box. Without `x`/`y` boxes stack at the top right. Options: `title`, `width`, `height`, `interactive`, `ttl_seconds`, `accent`. |
+| `board_update` | Change fields of an existing box by `id`. |
+| `board_remove`, `board_clear` | Remove one item or everything. |
+| `board_status` | Status pill at the top centre with a state colour (`listening`, `thinking`, `working`, `waiting`, `done`, `error`). |
+| `board_point` | Agent pointer with a caption that glides to a screen point. |
+| `board_annotate` | Highlight rectangle or arrow with a label. |
+| `board_ask` | Ask the user to pick an option and wait for the answer (or `timeout`). |
+| `board_screenshot` | PNG of the screen with or without the board, with the scale to map back to screen pixels. |
+| `board_info` | Screen size, DPI scale, items, and boxes the user closed. |
+| `board_config` | Show/hide the board, toggle hiding it from screen capture. |
+
+All coordinates are physical screen pixels, the same space as cua-driver's `scope:"desktop"` and element `frame`s.
+
+Markdown support is deliberately small: headings, paragraphs, bullet and numbered lists, quotes, rules, fenced
+code, pipe tables, `**bold**` and `` `code` ``. Use an `html` box for anything richer, including charts.

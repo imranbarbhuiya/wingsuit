@@ -17,7 +17,7 @@ pub struct Cmd {
     pub reply: mpsc::Sender<ToolResult>,
 }
 
-const INSTRUCTIONS: &str = "deskboard draws a transparent, always-on-top board over the user's Windows desktop. \
+const INSTRUCTIONS: &str = "wingsuit draws a transparent, always-on-top board over the user's Windows desktop. \
 Use it to show rich information (markdown, images, HTML), point at things, annotate regions, show a status pill and ask the user \
 to pick an option. All coordinates are physical screen pixels, the same space as board_screenshot at scale 1 and as desktop \
 automation tools such as cua-driver. Boxes without x/y stack in a column at the top right. The board is click-through except box \
@@ -131,7 +131,7 @@ fn dispatch(msg: &Value, tx: &mpsc::Sender<Cmd>, wake: fn()) -> Option<Value> {
                 json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": {"name": "deskboard", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {"name": "wingsuit", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": INSTRUCTIONS,
                 }),
             )

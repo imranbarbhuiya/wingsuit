@@ -1,5 +1,5 @@
-//! `deskboard --stdio`: bridges MCP over stdio to the running board's local HTTP endpoint,
-//! so a remote agent can connect with `ssh <pc> deskboard.exe --stdio` and no tunnel.
+//! `wingsuit --stdio`: bridges MCP over stdio to the running board's local HTTP endpoint,
+//! so a remote agent can connect with `ssh <pc> wingsuit.exe --stdio` and no tunnel.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -42,7 +42,7 @@ fn error_reply(line: &str, e: &str) -> Option<String> {
     Some(
         serde_json::json!({
             "jsonrpc": "2.0", "id": id,
-            "error": {"code": -32000, "message": format!("deskboard is not reachable on this PC: {e}")},
+            "error": {"code": -32000, "message": format!("wingsuit is not reachable on this PC: {e}")},
         })
         .to_string(),
     )

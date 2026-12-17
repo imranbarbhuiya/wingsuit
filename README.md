@@ -1,11 +1,13 @@
-# deskboard
+# Wingsuit
+
+**A heads-up display for AI agents on Windows.**
 
 A transparent, click-through, always-on-top board for Windows that agents drive over MCP. Use it to show the user
 rich information (markdown, images, HTML), point at things with a second cursor, highlight regions, show a status
 pill, and ask the user to pick an option before doing something irreversible.
 
 It is meant to sit next to a desktop automation driver such as [cua-driver](https://github.com/trycua/cua): the
-driver does the clicking and typing, deskboard does the showing.
+driver does the clicking and typing, wingsuit does the showing.
 
 - Single native exe (about 0.5 MB), Win32 + DirectComposition + Direct2D/DirectWrite.
 - WebView2 is created only while an `html` box exists.
@@ -18,19 +20,19 @@ driver does the clicking and typing, deskboard does the showing.
 
 ```powershell
 cargo build --release
-.\target\release\deskboard.exe            # starts the board and the MCP server on 127.0.0.1:8765
+.\target\release\wingsuit.exe            # starts the board and the MCP server on 127.0.0.1:8765
 ```
 
 It must run in the user's desktop session. Over SSH, register a logon task and start it:
 
 ```powershell
-schtasks /create /tn deskboard /tr "D:\code\deskboard\target\release\deskboard.exe" /sc onlogon /it /rl limited /f
-schtasks /run /tn deskboard
+schtasks /create /tn wingsuit /tr "D:\code\wingsuit\target\release\wingsuit.exe" /sc onlogon /it /rl limited /f
+schtasks /run /tn wingsuit
 ```
 
-`Ctrl+Alt+B` shows or hides the board. Logs and the access token live in `%LOCALAPPDATA%\deskboard`.
+`Ctrl+Alt+B` shows or hides the board. Logs and the access token live in `%LOCALAPPDATA%\wingsuit`.
 
-Options: `--port <n>` or `DESKBOARD_PORT` (default 8765), `DESKBOARD_TOKEN` to set the token instead of the
+Options: `--port <n>` or `WINGSUIT_PORT` (default 8765), `WINGSUIT_TOKEN` to set the token instead of the
 generated `token.txt`.
 
 ## Connect an agent
@@ -40,20 +42,20 @@ Over stdio from another machine (nothing to tunnel, the token stays on the PC):
 ```json
 {
   "mcpServers": {
-    "deskboard": {
+    "wingsuit": {
       "command": "ssh",
-      "args": ["win-pc", "D:\\code\\deskboard\\target\\release\\deskboard.exe", "--stdio"]
+      "args": ["my-pc", "D:\\code\\wingsuit\\target\\release\\wingsuit.exe", "--stdio"]
     },
     "cua-driver": {
       "command": "ssh",
-      "args": ["win-pc", "C:\\Users\\<you>\\AppData\\Local\\Programs\\Cua\\cua-driver\\bin\\cua-driver.exe", "mcp"]
+      "args": ["my-pc", "C:\\Users\\<you>\\AppData\\Local\\Programs\\Cua\\cua-driver\\bin\\cua-driver.exe", "mcp"]
     }
   }
 }
 ```
 
 On the same machine, use Streamable HTTP at `http://127.0.0.1:8765/mcp` with
-`Authorization: Bearer <token from %LOCALAPPDATA%\deskboard\token.txt>`.
+`Authorization: Bearer <token from %LOCALAPPDATA%\wingsuit\token.txt>`.
 
 ## Tools
 

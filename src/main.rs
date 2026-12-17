@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! deskboard: a transparent, click-through, always-on-top board that agents drive over MCP.
+//! wingsuit: a transparent, click-through, always-on-top board that agents drive over MCP.
 
 mod board;
 mod capture;
@@ -137,14 +137,14 @@ fn port_from_args() -> u16 {
         .position(|a| a == "--port")
         .and_then(|i| args.get(i + 1))
         .and_then(|p| p.parse().ok())
-        .or_else(|| std::env::var("DESKBOARD_PORT").ok().and_then(|p| p.parse().ok()))
+        .or_else(|| std::env::var("WINGSUIT_PORT").ok().and_then(|p| p.parse().ok()))
         .unwrap_or(8765)
 }
 
 fn run(port: u16) -> Result<()> {
     unsafe {
         let hinst = GetModuleHandleW(None)?;
-        let class = w!("DeskboardOverlay");
+        let class = w!("WingsuitOverlay");
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
@@ -162,7 +162,7 @@ fn run(port: u16) -> Result<()> {
             | WS_EX_LAYERED
             | WS_EX_TRANSPARENT
             | WS_EX_NOREDIRECTIONBITMAP;
-        let hwnd = CreateWindowExW(ex, class, w!("deskboard"), WS_POPUP, vx, vy, vw, vh, None, None, Some(hinst.into()), None)?;
+        let hwnd = CreateWindowExW(ex, class, w!("wingsuit"), WS_POPUP, vx, vy, vw, vh, None, None, Some(hinst.into()), None)?;
         HWND_RAW.store(hwnd.0 as isize, Ordering::Relaxed);
         SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
         if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
@@ -206,7 +206,7 @@ fn main() {
             log(format!("CoInitializeEx: {e}"));
             return;
         }
-        let _mutex = CreateMutexW(None, true, w!("Local\\deskboard-single-instance"));
+        let _mutex = CreateMutexW(None, true, w!("Local\\wingsuit-single-instance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             log("another instance is running, exiting");
             return;

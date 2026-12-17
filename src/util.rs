@@ -9,12 +9,12 @@ use windows::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
 };
 
-/// `%LOCALAPPDATA%\deskboard`, created on first use.
+/// `%LOCALAPPDATA%\wingsuit`, created on first use.
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("deskboard");
+    let dir = base.join("wingsuit");
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -27,7 +27,7 @@ pub fn log(msg: impl AsRef<str>) {
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(data_dir().join("deskboard.log"))
+        .open(data_dir().join("wingsuit.log"))
     {
         let _ = writeln!(f, "{secs} {}", msg.as_ref());
     }
@@ -41,9 +41,9 @@ pub fn random_hex(bytes: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Token from `DESKBOARD_TOKEN`, else from `token.txt` in the data dir, else a new one saved there.
+/// Token from `WINGSUIT_TOKEN`, else from `token.txt` in the data dir, else a new one saved there.
 pub fn load_token() -> String {
-    if let Ok(t) = std::env::var("DESKBOARD_TOKEN") {
+    if let Ok(t) = std::env::var("WINGSUIT_TOKEN") {
         if !t.trim().is_empty() {
             return t.trim().to_string();
         }

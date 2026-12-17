@@ -2,6 +2,11 @@
 
 **A heads-up display for AI agents on Windows.**
 
+[![Wingsuit demo: an agent reads the Hacker News front page in Chrome and charts it on the board](docs/demo.jpg)](docs/demo.mp4)
+
+*Demo (26 s, [watch](docs/demo.mp4)): the agent reads the Hacker News front page out of Chrome with cua-driver, charts
+it on the board, points at the hottest stories, and asks before opening the most discussed thread.*
+
 A transparent, click-through, always-on-top board for Windows that agents drive over MCP. Use it to show the user
 rich information (markdown, images, HTML), point at things with a second cursor, highlight regions, show a status
 pill, and ask the user to pick an option before doing something irreversible.

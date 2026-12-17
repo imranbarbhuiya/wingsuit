@@ -5,16 +5,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use windows::Win32::Security::Cryptography::{
-    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-};
-
-/// `%LOCALAPPDATA%\wingsuit`, created on first use.
+/// `%LOCALAPPDATA%\wingsuit` on Windows, `~/Library/Application Support/wingsuit` on macOS,
+/// created on first use.
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("wingsuit");
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"));
+    let dir = base.unwrap_or_else(std::env::temp_dir).join("wingsuit");
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -35,9 +33,7 @@ pub fn log(msg: impl AsRef<str>) {
 
 pub fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
-    // SAFETY: the buffer is valid for its whole length.
-    let status = unsafe { BCryptGenRandom(None, &mut buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
-    assert!(status.is_ok(), "BCryptGenRandom failed: {status:?}");
+    fill_random(&mut buf);
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -59,6 +55,18 @@ pub fn load_token() -> String {
     t
 }
 
-pub fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
+#[cfg(windows)]
+fn fill_random(buf: &mut [u8]) {
+    use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+    // SAFETY: the buffer is valid for its whole length.
+    let status = unsafe { BCryptGenRandom(None, buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    assert!(status.is_ok(), "BCryptGenRandom failed: {status:?}");
+}
+
+#[cfg(not(windows))]
+fn fill_random(buf: &mut [u8]) {
+    use std::io::Read;
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .expect("read /dev/urandom");
 }

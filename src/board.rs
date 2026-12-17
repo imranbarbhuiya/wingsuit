@@ -1,6 +1,7 @@
 //! Board state, MCP tool handling, layout and drawing. Lives on the UI thread only.
 
 use std::{
+    cell::Cell,
     collections::VecDeque,
     sync::mpsc,
     time::{Duration, Instant},
@@ -8,49 +9,31 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use webview2_com::Microsoft::Web::WebView2::Win32::*;
-use windows::{
-    Win32::{
-        Foundation::*,
-        Graphics::{
-            Direct2D::{Common::D2D1_COLOR_F, ID2D1Bitmap1},
-            DirectWrite::*,
-        },
-        UI::{
-            HiDpi::GetDpiForWindow,
-            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
-            WindowsAndMessaging::*,
-        },
-    },
-    core::{Interface, Result},
-};
 
 use crate::{
-    capture,
-    gfx::*,
     md::{self, BlockKind},
     mcp::{Cmd, ToolResult},
-    set_hit, set_pinned,
-    util::{data_dir, log},
-    web::{self, EnvState, Web, WebEvent},
+    platform::{Bitmap, Font, Gfx, Text, Web, WebEvent, WebHost, Window},
+    shared::*,
+    util::log,
 };
 
-const ANIM_TIMER: usize = 1;
-const HOUSE_TIMER: usize = 2;
+type Result<T> = std::result::Result<T, String>;
+
 const FADE: Duration = Duration::from_millis(160);
 /// An html box that is still loading shows a "Loading…" placeholder only after this long.
 const SHOW_LOADING_AFTER: Duration = Duration::from_millis(1500);
 const GLIDE: Duration = Duration::from_millis(260);
 
-fn bg() -> D2D1_COLOR_F { rgba(22, 24, 30, 0.94) }
-fn border() -> D2D1_COLOR_F { rgba(255, 255, 255, 0.11) }
-fn text() -> D2D1_COLOR_F { rgba(236, 238, 242, 1.0) }
-fn muted() -> D2D1_COLOR_F { rgba(236, 238, 242, 0.62) }
-fn amber() -> D2D1_COLOR_F { rgba(255, 184, 0, 1.0) }
-fn blue() -> D2D1_COLOR_F { rgba(64, 156, 255, 1.0) }
-fn dark() -> D2D1_COLOR_F { rgba(20, 20, 24, 1.0) }
+fn bg() -> Color { rgba(22, 24, 30, 0.94) }
+fn border() -> Color { rgba(255, 255, 255, 0.11) }
+fn text() -> Color { rgba(236, 238, 242, 1.0) }
+fn muted() -> Color { rgba(236, 238, 242, 0.62) }
+fn amber() -> Color { rgba(255, 184, 0, 1.0) }
+fn blue() -> Color { rgba(64, 156, 255, 1.0) }
+fn dark() -> Color { rgba(20, 20, 24, 1.0) }
 
-fn state_color(state: &str) -> D2D1_COLOR_F {
+fn state_color(state: &str) -> Color {
     match state {
         "listening" => blue(),
         "thinking" => rgba(168, 120, 255, 1.0),
@@ -99,7 +82,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn parse(s: &str) -> std::result::Result<Self, String> {
+    fn parse(s: &str) -> Result<Self> {
         match s {
             "markdown" => Ok(Self::Markdown),
             "image" => Ok(Self::Image),
@@ -118,8 +101,8 @@ impl Kind {
 
 struct Laid {
     kind: BlockKind,
-    layout: Option<IDWriteTextLayout>,
-    label: Option<IDWriteTextLayout>,
+    layout: Option<Text>,
+    label: Option<Text>,
     x: f32,
     y: f32,
     w: f32,
@@ -136,7 +119,7 @@ struct Item {
     req_h: Option<f32>,
     interactive: bool,
     expires: Option<Instant>,
-    accent: Option<D2D1_COLOR_F>,
+    accent: Option<Color>,
     born: Instant,
     // computed
     x: f32,
@@ -144,9 +127,9 @@ struct Item {
     w: f32,
     h: f32,
     laid: Option<(f32, Vec<Laid>, f32)>, // width, blocks, content height
-    title_layout: Option<IDWriteTextLayout>,
+    title_layout: Option<Text>,
     scroll: f32,
-    bitmap: Option<(ID2D1Bitmap1, u32, u32)>,
+    bitmap: Option<(Bitmap, u32, u32)>,
     err: Option<String>,
     web: Option<Web>,
     web_pending: bool,
@@ -235,7 +218,7 @@ struct Mark {
     id: String,
     shape: Shape,
     label: Option<String>,
-    color: D2D1_COLOR_F,
+    color: Color,
     expires: Option<Instant>,
     born: Instant,
 }
@@ -270,68 +253,69 @@ struct Ask {
     deadline: Instant,
     born: Instant,
     hover: Option<usize>,
-    rect: Rect,
-    buttons: Vec<Rect>,
     /// Client-space top-left; None centres it near the top.
     pos: Option<(f32, f32)>,
+    /// Computed by `prepare`, so hit testing and drawing agree.
+    laid: Option<AskLayout>,
+}
+
+struct AskLayout {
+    rect: Rect,
+    buttons: Vec<Rect>,
+    title: Option<Text>,
+    question: Text,
+    labels: Vec<Text>,
+}
+
+impl Ask {
+    fn rect(&self) -> Option<Rect> {
+        self.laid.as_ref().map(|l| l.rect)
+    }
+    fn buttons(&self) -> &[Rect] {
+        self.laid.as_ref().map(|l| l.buttons.as_slice()).unwrap_or(&[])
+    }
 }
 
 struct Formats {
     scale: f32,
-    body: IDWriteTextFormat,
-    h1: IDWriteTextFormat,
-    h2: IDWriteTextFormat,
-    h3: IDWriteTextFormat,
-    code: IDWriteTextFormat,
-    title: IDWriteTextFormat,
-    pill: IDWriteTextFormat,
-    button: IDWriteTextFormat,
-    question: IDWriteTextFormat,
-    caption: IDWriteTextFormat,
+    body: Font,
+    h1: Font,
+    h2: Font,
+    h3: Font,
+    code: Font,
+    title: Font,
+    pill: Font,
+    button: Font,
+    question: Font,
+    caption: Font,
 }
 
 impl Formats {
     fn new(g: &Gfx, s: f32) -> Result<Self> {
-        let ui = "Segoe UI";
-        let semi = DWRITE_FONT_WEIGHT_SEMI_BOLD;
-        let normal = DWRITE_FONT_WEIGHT_NORMAL;
-        let code = g.text_format("Consolas", 13.0 * s, normal)?;
-        unsafe { code.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)? };
+        let f = |size: f32, weight: Weight| g.font(FontSpec { size: size * s, weight, mono: false });
+        let (normal, semi) = (Weight::Normal, Weight::Semibold);
         Ok(Self {
             scale: s,
-            body: g.text_format(ui, 14.0 * s, normal)?,
-            h1: g.text_format(ui, 20.0 * s, semi)?,
-            h2: g.text_format(ui, 17.0 * s, semi)?,
-            h3: g.text_format(ui, 15.0 * s, semi)?,
-            code,
-            title: g.text_format(ui, 12.5 * s, semi)?,
-            pill: g.text_format(ui, 13.0 * s, semi)?,
-            button: g.text_format(ui, 13.5 * s, semi)?,
-            question: g.text_format(ui, 15.5 * s, semi)?,
-            caption: g.text_format(ui, 13.0 * s, DWRITE_FONT_WEIGHT_MEDIUM)?,
+            body: f(14.0, normal)?,
+            h1: f(20.0, semi)?,
+            h2: f(17.0, semi)?,
+            h3: f(15.0, semi)?,
+            code: g.font(FontSpec { size: 13.0 * s, weight: normal, mono: true })?,
+            title: f(12.5, semi)?,
+            pill: f(13.0, semi)?,
+            button: f(13.5, semi)?,
+            question: f(15.5, semi)?,
+            caption: f(13.0, Weight::Medium)?,
         })
     }
 }
 
-fn metrics(l: &IDWriteTextLayout) -> (f32, f32) {
-    let mut m = DWRITE_TEXT_METRICS::default();
-    unsafe {
-        let _ = l.GetMetrics(&mut m);
+fn apply_inline(l: &mut Text, b: &md::Block) {
+    for &(start, len) in &b.bold {
+        l.bold(start, len);
     }
-    (m.widthIncludingTrailingWhitespace, m.height)
-}
-
-fn apply_inline(l: &IDWriteTextLayout, b: &md::Block) {
-    unsafe {
-        for &(start, len) in &b.bold {
-            let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_RANGE { startPosition: start, length: len });
-        }
-        for &(start, len) in &b.code {
-            let _ = l.SetFontFamilyName(
-                windows::core::w!("Consolas"),
-                DWRITE_TEXT_RANGE { startPosition: start, length: len },
-            );
-        }
+    for &(start, len) in &b.code {
+        l.mono(start, len);
     }
 }
 
@@ -365,15 +349,15 @@ fn layout_markdown(g: &Gfx, f: &Formats, content: &str, cw: f32) -> Result<(Vec<
         }
         let pad_v = if matches!(b.kind, BlockKind::Code | BlockKind::Table) { 8.0 * s } else { 0.0 };
         let width = cw - indent - if pad_v > 0.0 { 10.0 * s } else { 0.0 };
-        let layout = g.layout(&b.text, fmt, width)?;
+        let mut layout = g.text(&b.text, fmt, width)?;
         if b.kind == BlockKind::Table {
-            unsafe { layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)? };
+            layout.no_wrap();
         }
-        apply_inline(&layout, b);
-        let (_, h) = metrics(&layout);
+        apply_inline(&mut layout, b);
+        let (_, h) = layout.size();
         let label = match &b.kind {
-            BlockKind::Bullet(level) => Some(g.layout(if *level == 0 { "•" } else { "◦" }, &f.body, 20.0 * s)?),
-            BlockKind::Numbered(n) => Some(g.layout(n, &f.body, 22.0 * s)?),
+            BlockKind::Bullet(level) => Some(g.text(if *level == 0 { "•" } else { "◦" }, &f.body, 20.0 * s)?),
+            BlockKind::Numbered(n) => Some(g.text(n, &f.body, 22.0 * s)?),
             _ => None,
         };
         out.push(Laid { kind: b.kind.clone(), layout: Some(layout), label, x: indent, y: y + pad_v, w: width, h });
@@ -385,7 +369,7 @@ fn layout_markdown(g: &Gfx, f: &Formats, content: &str, cw: f32) -> Result<(Vec<
 }
 
 /// Image bytes from base64, a data: URL or a file path.
-fn image_bytes(content: &str) -> std::result::Result<Vec<u8>, String> {
+fn image_bytes(content: &str) -> Result<Vec<u8>> {
     let c = content.trim();
     if let Some(idx) = c.find("base64,").filter(|_| c.starts_with("data:")) {
         return decode_b64(&c[idx + 7..]);
@@ -398,15 +382,28 @@ fn image_bytes(content: &str) -> std::result::Result<Vec<u8>, String> {
     decode_b64(c)
 }
 
-fn decode_b64(s: &str) -> std::result::Result<Vec<u8>, String> {
+fn decode_b64(s: &str) -> Result<Vec<u8>> {
     let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     STANDARD.decode(clean).map_err(|e| format!("invalid base64 image: {e}"))
+}
+
+fn shot_result(shot: Shot) -> Vec<Value> {
+    let scale = shot.screen_width as f64 / shot.width as f64;
+    vec![
+        json!({"type": "image", "data": STANDARD.encode(&shot.png), "mimeType": "image/png"}),
+        json!({"type": "text", "text": json!({
+            "width": shot.width, "height": shot.height,
+            "screen": {"x": shot.origin.0, "y": shot.origin.1, "width": shot.screen_width, "height": shot.screen_height},
+            "scale": scale,
+            "note": "screen_x = origin_x + image_x * scale",
+        }).to_string()}),
+    ]
 }
 
 // ---------- board ----------
 
 pub struct Board {
-    hwnd: HWND,
+    window: Window,
     gfx: Gfx,
     fmt: Formats,
     origin: (i32, i32),
@@ -421,21 +418,21 @@ pub struct Board {
     drag: Option<(String, f32, f32)>,
     hover_close: Option<String>,
     web_hover: Option<String>,
-    web_env: EnvState,
-    web_waiting: Vec<String>,
+    webs: WebHost,
     anim_timer: bool,
     house_timer: bool,
     hide_from_capture: bool,
     visible: bool,
+    /// Where the status pill was last drawn, so a pulse alone redraws only that spot.
+    pill_rect: Cell<Option<Rect>>,
+    pulse_tick: Cell<bool>,
 }
 
 impl Board {
-    pub fn new(hwnd: HWND, rx: mpsc::Receiver<Cmd>, origin: (i32, i32), size: (i32, i32)) -> Result<Self> {
-        let gfx = Gfx::new(hwnd, size.0 as u32, size.1 as u32)?;
-        let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
-        let fmt = Formats::new(&gfx, scale.max(1.0))?;
+    pub fn new(window: Window, gfx: Gfx, rx: mpsc::Receiver<Cmd>, origin: (i32, i32)) -> Result<Self> {
+        let fmt = Formats::new(&gfx, window.scale())?;
         Ok(Self {
-            hwnd,
+            window,
             gfx,
             fmt,
             origin,
@@ -450,12 +447,13 @@ impl Board {
             drag: None,
             hover_close: None,
             web_hover: None,
-            web_env: EnvState::None,
-            web_waiting: Vec::new(),
+            webs: WebHost::new(),
             anim_timer: false,
             house_timer: false,
             hide_from_capture: true,
             visible: true,
+            pill_rect: Cell::new(None),
+            pulse_tick: Cell::new(false),
         })
     }
 
@@ -464,11 +462,11 @@ impl Board {
     }
 
     fn screen_w(&self) -> f32 {
-        self.gfx.width as f32
+        self.gfx.width()
     }
 
     fn screen_h(&self) -> f32 {
-        self.gfx.height as f32
+        self.gfx.height()
     }
 
     /// Screen coordinates to client coordinates.
@@ -485,9 +483,9 @@ impl Board {
         })
     }
 
-    pub fn on_display_change(&mut self, origin: (i32, i32), size: (i32, i32)) {
+    pub fn on_display_change(&mut self, origin: (i32, i32), size: (f32, f32)) {
         self.origin = origin;
-        if let Err(e) = self.gfx.resize(size.0 as u32, size.1 as u32) {
+        if let Err(e) = self.gfx.resize(size.0, size.1) {
             log(format!("resize failed: {e}"));
         }
         for it in &mut self.items {
@@ -502,25 +500,9 @@ impl Board {
 
     fn set_visible(&mut self, on: bool) {
         self.visible = on;
-        unsafe {
-            let _ = ShowWindow(self.hwnd, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
-        }
+        self.window.show(on);
         if on {
             self.render();
-        }
-    }
-
-    fn raise(&self) {
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
         }
     }
 
@@ -536,7 +518,7 @@ impl Board {
             }
         }
         if changed {
-            self.raise();
+            self.window.raise();
             self.render();
         }
     }
@@ -555,7 +537,7 @@ impl Board {
             "board_point" => self.point(a),
             "board_annotate" => self.annotate(a),
             "board_ask" => return self.ask(a, reply),
-            "board_screenshot" => self.screenshot(a),
+            "board_screenshot" => return self.screenshot(a, reply),
             "board_info" => text_result(self.info()),
             "board_config" => self.config(a),
             other => Err(format!("unknown tool: {other}")),
@@ -605,7 +587,7 @@ impl Board {
                 it.reset_content();
                 if let Some(w) = &it.web {
                     if let Err(e) = w.load(&it.content) {
-                        it.err = Some(e.message().to_string());
+                        it.err = Some(e);
                     }
                 }
             }
@@ -655,7 +637,7 @@ impl Board {
 
     fn close_web(&mut self, idx: usize) {
         if let Some(w) = self.items[idx].web.take() {
-            w.close(&self.gfx.root);
+            w.close(&self.gfx);
         }
     }
 
@@ -778,45 +760,35 @@ impl Board {
             deadline: Instant::now() + Duration::from_secs_f32(timeout),
             born: Instant::now(),
             hover: None,
-            rect: [0.0; 4],
-            buttons: Vec::new(),
             pos: match (num(a, "x"), num(a, "y")) {
                 (Some(x), Some(y)) => Some(self.to_client(x, y)),
                 _ => None,
             },
+            laid: None,
         });
         None
     }
 
-    fn screenshot(&mut self, a: &Value) -> ToolResult {
+    /// Replies through `reply`, possibly after this returns (macOS captures off the main thread).
+    fn screenshot(&mut self, a: &Value, reply: mpsc::Sender<ToolResult>) -> Option<ToolResult> {
         let include = boolean(a, "include_board").unwrap_or(true);
         let max_w = num(a, "max_width").unwrap_or(1600.0).clamp(200.0, 8000.0) as u32;
-        let flip = include == self.hide_from_capture;
-        if flip {
-            self.apply_affinity(!self.hide_from_capture);
-            std::thread::sleep(Duration::from_millis(120));
-        }
-        let shot = capture::capture(&self.gfx.wic, max_w);
-        if flip {
-            self.apply_affinity(self.hide_from_capture);
-        }
-        let shot = shot.map_err(|e| format!("capture failed: {e}"))?;
-        let scale = shot.screen_width as f64 / shot.width as f64;
-        Ok(vec![
-            json!({"type": "image", "data": STANDARD.encode(&shot.png), "mimeType": "image/png"}),
-            json!({"type": "text", "text": json!({
-                "width": shot.width, "height": shot.height,
-                "screen": {"x": shot.origin.0, "y": shot.origin.1, "width": shot.screen_width, "height": shot.screen_height},
-                "scale": scale,
-                "note": "screen_x = origin_x + image_x * scale",
-            }).to_string()}),
-        ])
+        self.window.screenshot(
+            &self.gfx,
+            include,
+            self.hide_from_capture,
+            max_w,
+            Box::new(move |shot| {
+                let _ = reply.send(shot.map_err(|e| format!("capture failed: {e}")).map(shot_result));
+            }),
+        );
+        None
     }
 
-    fn apply_affinity(&self, hide: bool) {
-        unsafe {
-            let _ = SetWindowDisplayAffinity(self.hwnd, if hide { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
-        }
+    /// Re-applies the capture setting after a screenshot changed it temporarily.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn restore_capture(&self) {
+        self.window.exclude_from_capture(self.hide_from_capture);
     }
 
     fn info(&self) -> Value {
@@ -836,7 +808,7 @@ impl Board {
             })
             .collect();
         json!({
-            "screen": {"x": self.origin.0, "y": self.origin.1, "width": self.gfx.width, "height": self.gfx.height},
+            "screen": {"x": self.origin.0, "y": self.origin.1, "width": self.screen_w(), "height": self.screen_h()},
             "scale": self.s(),
             "items": items,
             "annotations": self.marks.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
@@ -844,7 +816,7 @@ impl Board {
             "asking": self.ask.as_ref().map(|a| json!({
                 "question": a.question,
                 "options": a.options,
-                "buttons": a.buttons.iter().map(|b| self.to_screen_rect(b)).collect::<Vec<_>>(),
+                "buttons": a.buttons().iter().map(|b| self.to_screen_rect(b)).collect::<Vec<_>>(),
             })),
             "dismissed_by_user": self.dismissed,
             "visible": self.visible,
@@ -855,7 +827,7 @@ impl Board {
     fn config(&mut self, a: &Value) -> ToolResult {
         if let Some(h) = boolean(a, "hide_from_capture") {
             self.hide_from_capture = h;
-            self.apply_affinity(h);
+            self.window.exclude_from_capture(h);
         }
         if let Some(v) = boolean(a, "visible") {
             self.set_visible(v);
@@ -866,45 +838,25 @@ impl Board {
     // ---------- webview events ----------
 
     pub fn drain_web(&mut self) {
-        for ev in web::take_events() {
+        for ev in self.webs.poll(&self.window, &self.gfx) {
             match ev {
-                WebEvent::Env(Ok(env)) => {
-                    for id in std::mem::take(&mut self.web_waiting) {
-                        if let Err(e) = web::start_controller(&env, self.hwnd, id.clone()) {
-                            self.web_failed(&id, e.message().to_string());
-                        }
-                    }
-                    self.web_env = EnvState::Ready(env);
-                }
-                WebEvent::Env(Err(e)) => {
-                    log(format!("webview2 environment failed: {e}"));
-                    for id in std::mem::take(&mut self.web_waiting) {
-                        self.web_failed(&id, e.clone());
-                    }
-                    self.web_env = EnvState::Failed(e);
-                }
-                WebEvent::Controller(id, Ok(comp)) => {
-                    let Some(idx) = self.items.iter().position(|i| i.id == id && i.kind == Kind::Html) else {
-                        if let Ok(c) = comp.cast::<ICoreWebView2Controller>() {
-                            unsafe {
-                                let _ = c.Close();
-                            }
-                        }
+                WebEvent::Ready(id, w) => {
+                    let Some(it) = self.items.iter_mut().find(|i| i.id == id && i.kind == Kind::Html) else {
+                        w.close(&self.gfx);
                         continue;
                     };
-                    match Web::attach(id.clone(), comp, &self.gfx.dcomp, &self.gfx.root, &self.gfx.top) {
-                        Ok(w) => {
-                            let it = &mut self.items[idx];
-                            if let Err(e) = w.load(&it.content) {
-                                it.err = Some(e.message().to_string());
-                            }
-                            it.web = Some(w);
-                            it.web_pending = false;
-                        }
-                        Err(e) => self.web_failed(&id, e.message().to_string()),
+                    if let Err(e) = w.load(&it.content) {
+                        it.err = Some(e);
+                    }
+                    it.web = Some(w);
+                    it.web_pending = false;
+                }
+                WebEvent::Failed(id, e) => {
+                    if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                        it.web_pending = false;
+                        it.err = Some(format!("{}: {e}", WebHost::NAME));
                     }
                 }
-                WebEvent::Controller(id, Err(e)) => self.web_failed(&id, e),
                 WebEvent::Loaded(id) => {
                     if let Some(it) = self.items.iter_mut().find(|i| i.id == id && !i.loaded) {
                         if !it.shown() {
@@ -918,50 +870,31 @@ impl Board {
         self.render();
     }
 
-    fn web_failed(&mut self, id: &str, e: String) {
-        if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
-            it.web_pending = false;
-            it.err = Some(format!("WebView2: {e}"));
-        }
-    }
-
     fn request_web(&mut self, idx: usize) {
-        let id = self.items[idx].id.clone();
         self.items[idx].web_pending = true;
-        match &self.web_env {
-            EnvState::Ready(env) => {
-                if let Err(e) = web::start_controller(env, self.hwnd, id.clone()) {
-                    self.web_failed(&id, e.message().to_string());
-                }
-            }
-            EnvState::Pending => self.web_waiting.push(id),
-            EnvState::None => {
-                let dir = data_dir().join("webview2");
-                match web::start_environment(&dir.to_string_lossy()) {
-                    Ok(()) => {
-                        self.web_env = EnvState::Pending;
-                        self.web_waiting.push(id);
-                    }
-                    Err(e) => {
-                        let msg = e.message().to_string();
-                        self.web_env = EnvState::Failed(msg.clone());
-                        self.web_failed(&id, msg);
-                    }
-                }
-            }
-            EnvState::Failed(e) => {
-                let e = e.clone();
-                self.web_failed(&id, e);
-            }
-        }
+        let id = self.items[idx].id.clone();
+        self.webs.request(&id, &self.window, &self.gfx);
     }
 
     // ---------- timers ----------
 
-    pub fn on_timer(&mut self, id: usize) {
-        if id == HOUSE_TIMER {
+    pub fn on_timer(&mut self, t: Timer) {
+        if t == Timer::House {
             self.expire();
-            self.raise();
+            self.window.raise();
+        }
+        // Only the pill's ring is moving: repaint just the pill where the platform can.
+        if t == Timer::Anim && self.visible && !self.gfx.immediate() && !self.animating_besides_pulse() {
+            if let Some(r) = self.pill_rect.get() {
+                // 30 fps is plenty for the ring and halves the cost.
+                self.pulse_tick.set(!self.pulse_tick.get());
+                if self.pulse_tick.get() {
+                    return;
+                }
+                let pad = 14.0 * self.s();
+                self.gfx.invalidate_rect(Layer::Top, [r[0] - pad, r[1] - pad, r[2] + pad, r[3] + pad]);
+                return;
+            }
         }
         self.render();
     }
@@ -984,24 +917,22 @@ impl Board {
     }
 
     fn animating(&self) -> bool {
+        self.animating_besides_pulse() || self.status.as_ref().is_some_and(|s| pulsing(&s.state))
+    }
+
+    fn animating_besides_pulse(&self) -> bool {
         let fresh = |b: Instant| b.elapsed() < FADE;
         self.items.iter().any(|i| fresh(i.born) || !i.shown())
             || self.marks.iter().any(|m| fresh(m.born))
             || self.ask.as_ref().is_some_and(|a| fresh(a.born))
             || self.pointer.as_ref().is_some_and(|p| p.start.elapsed() < GLIDE)
-            || self.status.as_ref().is_some_and(|s| fresh(s.born) || pulsing(&s.state))
+            || self.status.as_ref().is_some_and(|s| fresh(s.born))
     }
 
     fn schedule(&mut self) {
         let anim = self.visible && self.animating();
         if anim != self.anim_timer {
-            unsafe {
-                if anim {
-                    SetTimer(Some(self.hwnd), ANIM_TIMER, 16, None);
-                } else {
-                    let _ = KillTimer(Some(self.hwnd), ANIM_TIMER);
-                }
-            }
+            self.window.timer(Timer::Anim, anim);
             self.anim_timer = anim;
         }
         let house = self.ask.is_some()
@@ -1009,31 +940,20 @@ impl Board {
             || self.marks.iter().any(|m| m.expires.is_some())
             || !self.items.is_empty();
         if house != self.house_timer {
-            unsafe {
-                if house {
-                    SetTimer(Some(self.hwnd), HOUSE_TIMER, 500, None);
-                } else {
-                    let _ = KillTimer(Some(self.hwnd), HOUSE_TIMER);
-                }
-            }
+            self.window.timer(Timer::House, house);
             self.house_timer = house;
         }
     }
 
     // ---------- mouse ----------
 
-    pub fn on_mouse(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) {
+    pub fn on_mouse(&mut self, m: Mouse) {
         let s = self.s();
-        let (mut x, mut y) = ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32);
-        if msg == WM_MOUSEWHEEL {
-            // Wheel coordinates are in screen space.
-            (x, y) = self.to_client(x, y);
-        }
-        let keys = (wp.0 & 0xffff) as u32;
+        let (x, y, keys) = (m.x, m.y, m.keys);
         let mut dirty = false;
 
-        match msg {
-            WM_MOUSEMOVE => {
+        match m.kind {
+            MouseKind::Move => {
                 if let Some((id, dx, dy)) = self.drag.clone() {
                     if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
                         it.pos = Some((x - dx, y - dy));
@@ -1048,7 +968,7 @@ impl Board {
                         dirty = true;
                     }
                     if let Some(ask) = &mut self.ask {
-                        let hover = ask.buttons.iter().position(|b| contains(b, x, y));
+                        let hover = ask.buttons().iter().position(|b| contains(b, x, y));
                         if hover != ask.hover {
                             ask.hover = hover;
                             dirty = true;
@@ -1058,26 +978,39 @@ impl Board {
                     if self.web_hover != web_target.as_ref().map(|(i, ..)| self.items[*i].id.clone()) {
                         if let Some(prev) = self.web_hover.take() {
                             if let Some(w) = self.items.iter().find(|i| i.id == prev).and_then(|i| i.web.as_ref()) {
-                                w.mouse(COREWEBVIEW2_MOUSE_EVENT_KIND_LEAVE, 0, 0, 0, 0);
+                                w.mouse(MouseKind::Leave, 0, 0.0, 0.0);
                             }
                         }
                         self.web_hover = web_target.as_ref().map(|(i, ..)| self.items[*i].id.clone());
                     }
                     if let Some((i, wx, wy)) = web_target {
                         if let Some(w) = &self.items[i].web {
-                            w.mouse(COREWEBVIEW2_MOUSE_EVENT_KIND_MOVE, keys, 0, wx, wy);
+                            w.mouse(MouseKind::Move, keys, wx, wy);
                         }
                     }
                 }
             }
-            WM_LBUTTONDOWN => {
+            MouseKind::Leave => {
+                if self.hover_close.take().is_some() {
+                    dirty = true;
+                }
+                if let Some(ask) = &mut self.ask {
+                    if ask.hover.take().is_some() {
+                        dirty = true;
+                    }
+                }
+            }
+            MouseKind::Down => {
                 if let Some(ask) = &self.ask {
-                    if let Some(choice) = ask.buttons.iter().position(|b| contains(b, x, y)) {
+                    if let Some(choice) = ask.buttons().iter().position(|b| contains(b, x, y)) {
                         let ask = self.ask.take().expect("ask");
                         let _ = ask
                             .reply
                             .send(text_result(json!({"answer": ask.options[choice], "index": choice})));
                         self.render();
+                        return;
+                    }
+                    if ask.rect().is_some_and(|r| contains(&r, x, y)) {
                         return;
                     }
                 }
@@ -1093,46 +1026,38 @@ impl Board {
                         dirty = true;
                     } else if contains(&it.bar_rect(s), x, y) {
                         self.drag = Some((it.id.clone(), x - it.x, y - it.y));
-                        set_pinned(true);
-                        unsafe {
-                            SetCapture(self.hwnd);
-                        }
+                        self.window.grab_mouse(true);
                     } else if let Some((i, wx, wy)) = self.web_target(x, y) {
                         if let Some(w) = &self.items[i].web {
-                            w.mouse(COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOWN, keys, 0, wx, wy);
+                            w.mouse(MouseKind::Down, keys, wx, wy);
                         }
                     }
                 }
             }
-            WM_LBUTTONUP => {
+            MouseKind::Up => {
                 if self.drag.take().is_some() {
-                    set_pinned(false);
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
+                    self.window.grab_mouse(false);
                 } else if let Some((i, wx, wy)) = self.web_target(x, y) {
                     if let Some(w) = &self.items[i].web {
-                        w.mouse(COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_UP, keys, 0, wx, wy);
+                        w.mouse(MouseKind::Up, keys, wx, wy);
                     }
                 }
             }
-            WM_MOUSEWHEEL => {
-                let delta = ((wp.0 >> 16) & 0xffff) as i16;
+            MouseKind::Wheel(notches) => {
                 if let Some((i, wx, wy)) = self.web_target(x, y) {
                     if let Some(w) = &self.items[i].web {
-                        w.mouse(COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL, keys, delta as i32 as u32, wx, wy);
+                        w.mouse(MouseKind::Wheel(notches), keys, wx, wy);
                     }
                 } else if let Some(i) = self.top_item_at(x, y).filter(|&i| self.items[i].interactive) {
                     let it = &mut self.items[i];
                     if let Some((_, _, content_h)) = &it.laid {
                         let view = it.h - it.bar(s) - 18.0 * s;
                         let max = (content_h - view).max(0.0);
-                        it.scroll = (it.scroll - delta as f32 / 120.0 * 48.0 * s).clamp(0.0, max);
+                        it.scroll = (it.scroll - notches * 48.0 * s).clamp(0.0, max);
                         dirty = true;
                     }
                 }
             }
-            _ => {}
         }
         if dirty {
             self.render();
@@ -1144,7 +1069,7 @@ impl Board {
     }
 
     /// Interactive html box under the point, with the point relative to its webview.
-    fn web_target(&self, x: f32, y: f32) -> Option<(usize, i32, i32)> {
+    fn web_target(&self, x: f32, y: f32) -> Option<(usize, f32, f32)> {
         let s = self.s();
         let i = self.top_item_at(x, y)?;
         let it = &self.items[i];
@@ -1152,13 +1077,13 @@ impl Board {
             return None;
         }
         let r = it.web_rect(s);
-        contains(&r, x, y).then(|| (i, (x - r[0]) as i32, (y - r[1]) as i32))
+        contains(&r, x, y).then(|| (i, x - r[0], y - r[1]))
     }
 
     // ---------- layout ----------
 
     fn prepare(&mut self) {
-        let scale = (unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0).max(1.0);
+        let scale = self.window.scale();
         if (scale - self.fmt.scale).abs() > 0.01 {
             match Formats::new(&self.gfx, scale) {
                 Ok(f) => {
@@ -1185,12 +1110,10 @@ impl Board {
                 } * s);
                 if it.title_layout.is_none() {
                     if let Some(t) = &it.title {
-                        it.title_layout = self.gfx.layout(t, &self.fmt.title, it.w - 48.0 * s).ok();
-                        if let Some(l) = &it.title_layout {
-                            unsafe {
-                                let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                            }
-                        }
+                        it.title_layout = self.gfx.text(t, &self.fmt.title, it.w - 48.0 * s).ok().map(|mut l| {
+                            l.no_wrap();
+                            l
+                        });
                     }
                 }
                 let bar = it.bar(s);
@@ -1237,7 +1160,7 @@ impl Board {
         // Stack boxes without a position in columns from the top right.
         let margin = 16.0 * s;
         let gap = 12.0 * s;
-        let top = margin;
+        let top = margin + self.window.top_inset();
         let mut right = sw - margin;
         let mut y = top;
         let mut col_w = 0.0f32;
@@ -1261,15 +1184,21 @@ impl Board {
         for it in self.items.iter_mut() {
             let r = it.web_rect(s);
             let opacity = if it.shown() { fade(it.born) } else { 0.0 };
+            let interactive = it.interactive;
             if let Some(w) = &mut it.web {
-                if let Err(e) = w.place(r[0], r[1], (r[2] - r[0]) as i32, (r[3] - r[1]) as i32, opacity) {
+                if let Err(e) = w.place(&self.gfx, r, opacity, interactive) {
                     log(format!("webview place: {e}"));
                 }
             }
         }
+
+        if let Err(e) = self.layout_ask() {
+            log(format!("ask layout: {e}"));
+        }
     }
 
-    fn hit_regions(&self) -> Vec<Rect> {
+    /// Screen-space rectangles that take the mouse, and the subset drawn above web views.
+    fn hit_regions(&self) -> (Vec<Rect>, Vec<Rect>) {
         let s = self.s();
         let (ox, oy) = (self.origin.0 as f32, self.origin.1 as f32);
         let shift = |r: Rect| [r[0] + ox, r[1] + oy, r[2] + ox, r[3] + oy];
@@ -1279,10 +1208,9 @@ impl Board {
             .filter(|i| i.shown())
             .map(|i| shift(if i.interactive { i.rect() } else { i.bar_rect(s) }))
             .collect();
-        if let Some(a) = &self.ask {
-            out.push(shift(a.rect));
-        }
-        out
+        let above: Vec<Rect> = self.ask.as_ref().and_then(Ask::rect).map(shift).into_iter().collect();
+        out.extend(&above);
+        (out, above)
     }
 
     // ---------- drawing ----------
@@ -1296,25 +1224,43 @@ impl Board {
         if let Err(e) = self.draw() {
             log(format!("draw failed: {e}"));
         }
-        set_hit(self.hit_regions());
+        let (hit, above) = self.hit_regions();
+        self.window.set_hit(hit, above);
         self.schedule();
     }
 
+    /// Draws both layers now, or asks the platform to call `paint` for each when it redraws.
     fn draw(&mut self) -> Result<()> {
-        self.gfx.begin(Layer::Base)?;
-        for i in 0..self.items.len() {
-            self.draw_item(i)?;
+        if !self.gfx.immediate() {
+            self.gfx.invalidate();
+            return Ok(());
         }
-        self.gfx.end(Layer::Base)?;
-        self.gfx.begin(Layer::Top)?;
-        for m in &self.marks {
-            self.draw_mark(m)?;
+        for layer in [Layer::Base, Layer::Top] {
+            self.gfx.begin(layer)?;
+            let drawn = self.paint(layer);
+            self.gfx.end(layer)?;
+            drawn?;
         }
-        self.draw_ask()?;
-        self.draw_pointer()?;
-        self.draw_status()?;
-        self.gfx.end(Layer::Top)?;
         self.gfx.commit()
+    }
+
+    pub fn paint(&self, layer: Layer) -> Result<()> {
+        match layer {
+            Layer::Base => {
+                for i in 0..self.items.len() {
+                    self.draw_item(i)?;
+                }
+            }
+            Layer::Top => {
+                for m in &self.marks {
+                    self.draw_mark(m)?;
+                }
+                self.draw_ask();
+                self.draw_pointer()?;
+                self.draw_status()?;
+            }
+        }
+        Ok(())
     }
 
     fn panel(&self, r: &Rect, radius: f32, a: f32) {
@@ -1341,9 +1287,9 @@ impl Board {
         }
         let bar = it.bar(s);
         if let Some(l) = &it.title_layout {
-            let (_, th) = metrics(l);
+            let (_, th) = l.size();
             g.push_clip(&[r[0], r[1], r[2] - 30.0 * s, r[1] + bar]);
-            g.draw_layout(l, r[0] + 14.0 * s, r[1] + (bar - th) / 2.0 + 1.0 * s, with_alpha(muted(), a));
+            g.draw_text(l, r[0] + 14.0 * s, r[1] + (bar - th) / 2.0 + 1.0 * s, with_alpha(muted(), a));
             g.pop_clip();
         }
         let c = it.close_rect(s);
@@ -1359,8 +1305,8 @@ impl Board {
         let body = it.body_rect(s);
         let pad = 14.0 * s;
         if let Some(e) = &it.err {
-            let l = g.layout(e, &self.fmt.body, it.w - 2.0 * pad)?;
-            g.draw_layout(&l, body[0] + pad, body[1] + 4.0 * s, with_alpha(rgba(255, 120, 110, 1.0), a));
+            let l = g.text(e, &self.fmt.body, it.w - 2.0 * pad)?;
+            g.draw_text(&l, body[0] + pad, body[1] + 4.0 * s, with_alpha(rgba(255, 120, 110, 1.0), a));
             return Ok(());
         }
         match it.kind {
@@ -1388,8 +1334,8 @@ impl Board {
             }
             Kind::Html => {
                 if it.web.is_none() {
-                    let l = g.layout("Loading…", &self.fmt.body, 200.0 * s)?;
-                    g.draw_layout(&l, body[0] + pad, body[1] + 4.0 * s, with_alpha(muted(), a));
+                    let l = g.text("Loading…", &self.fmt.body, 200.0 * s)?;
+                    g.draw_text(&l, body[0] + pad, body[1] + 4.0 * s, with_alpha(muted(), a));
                 }
             }
         }
@@ -1411,14 +1357,14 @@ impl Board {
                 );
                 g.push_clip(&[ox, y - pad, ox + b.w + b.x + 6.0 * s, y + b.h + pad]);
                 if let Some(l) = &b.layout {
-                    g.draw_layout(l, x, y, with_alpha(text(), a));
+                    g.draw_text(l, x, y, with_alpha(text(), a));
                 }
                 g.pop_clip();
             }
             BlockKind::Quote => {
                 g.fill_rr(&[ox, y + 2.0 * s, ox + 3.0 * s, y + b.h - 2.0 * s], 1.5 * s, with_alpha(border(), a * 2.0));
                 if let Some(l) = &b.layout {
-                    g.draw_layout(l, x, y, with_alpha(muted(), a));
+                    g.draw_text(l, x, y, with_alpha(muted(), a));
                 }
             }
             kind => {
@@ -1427,22 +1373,22 @@ impl Board {
                         BlockKind::Numbered(_) => x - 22.0 * s,
                         _ => x - 13.0 * s,
                     };
-                    g.draw_layout(label, lx, y, with_alpha(muted(), a));
+                    g.draw_text(label, lx, y, with_alpha(muted(), a));
                 }
                 if let Some(l) = &b.layout {
-                    g.draw_layout(l, x, y, with_alpha(text(), a));
+                    g.draw_text(l, x, y, with_alpha(text(), a));
                 }
             }
         }
     }
 
-    fn tag(&self, text_s: &str, x: f32, bottom: f32, color: D2D1_COLOR_F, a: f32) -> Result<()> {
+    fn tag(&self, text_s: &str, x: f32, bottom: f32, color: Color, a: f32) -> Result<()> {
         let s = self.s();
-        let l = self.gfx.layout(text_s, &self.fmt.caption, 360.0 * s)?;
-        let (tw, th) = metrics(&l);
+        let l = self.gfx.text(text_s, &self.fmt.caption, 360.0 * s)?;
+        let (tw, th) = l.size();
         let r = [x, bottom - th - 8.0 * s, x + tw + 14.0 * s, bottom];
         self.gfx.fill_rr(&r, 6.0 * s, with_alpha(color, a));
-        self.gfx.draw_layout(&l, x + 7.0 * s, r[1] + 4.0 * s, with_alpha(dark(), a));
+        self.gfx.draw_text(&l, x + 7.0 * s, r[1] + 4.0 * s, with_alpha(dark(), a));
         Ok(())
     }
 
@@ -1490,32 +1436,36 @@ impl Board {
         let pts: Vec<(f32, f32)> = shape.iter().map(|(px, py)| (x + px * k, y + py * k)).collect();
         g.polygon(&pts, dark(), Some((rgba(255, 255, 255, 1.0), 1.6 * s)))?;
         if let Some(label) = &p.label {
-            let l = g.layout(label, &self.fmt.caption, 340.0 * s)?;
-            let (tw, th) = metrics(&l);
+            let l = g.text(label, &self.fmt.caption, 340.0 * s)?;
+            let (tw, th) = l.size();
             let bx = x + 18.0 * k;
             let by = y + 18.0 * k;
             let r = [bx, by, bx + tw + 20.0 * s, by + th + 12.0 * s];
             g.fill_rr(&[r[0], r[1] + 2.0 * s, r[2], r[3] + 3.0 * s], 9.0 * s, rgba(0, 0, 0, 0.20));
             g.fill_rr(&r, 9.0 * s, rgba(255, 255, 255, 0.97));
-            g.draw_layout(&l, bx + 10.0 * s, by + 6.0 * s, dark());
+            g.draw_text(&l, bx + 10.0 * s, by + 6.0 * s, dark());
         }
         Ok(())
     }
 
     fn draw_status(&self) -> Result<()> {
-        let Some(st) = &self.status else { return Ok(()) };
+        let Some(st) = &self.status else {
+            self.pill_rect.set(None);
+            return Ok(());
+        };
         let s = self.s();
         let g = &self.gfx;
         let a = fade(st.born);
-        let l = g.layout(&st.text, &self.fmt.pill, self.screen_w() * 0.5)?;
-        unsafe { l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)? };
-        let (tw, th) = metrics(&l);
+        let mut l = g.text(&st.text, &self.fmt.pill, self.screen_w() * 0.5)?;
+        l.no_wrap();
+        let (tw, th) = l.size();
         let h = 34.0 * s;
         let w = tw + 46.0 * s;
         let cx = st.pos.0.unwrap_or(self.screen_w() / 2.0);
         let x = (cx - w / 2.0).clamp(0.0, (self.screen_w() - w).max(0.0));
-        let y = st.pos.1.unwrap_or(10.0 * s).clamp(0.0, (self.screen_h() - h).max(0.0));
+        let y = st.pos.1.unwrap_or(10.0 * s + self.window.top_inset()).clamp(0.0, (self.screen_h() - h).max(0.0));
         let r = [x, y, x + w, y + h];
+        self.pill_rect.set(Some(r));
         self.panel(&r, h / 2.0, a);
         let color = state_color(&st.state);
         let (cx, cy) = (x + 19.0 * s, y + h / 2.0);
@@ -1524,17 +1474,16 @@ impl Board {
             g.stroke_ellipse(cx, cy, 4.5 * s + t * 7.0 * s, with_alpha(color, (1.0 - t) * 0.7 * a), 1.6 * s);
         }
         g.fill_ellipse(cx, cy, 4.5 * s, 4.5 * s, with_alpha(color, a));
-        g.draw_layout(&l, x + 32.0 * s, y + (h - th) / 2.0, with_alpha(text(), a));
+        g.draw_text(&l, x + 32.0 * s, y + (h - th) / 2.0, with_alpha(text(), a));
         Ok(())
     }
 
-    fn draw_ask(&mut self) -> Result<()> {
+    fn layout_ask(&mut self) -> Result<()> {
         let s = self.s();
         let sw = self.screen_w();
         let sh = self.screen_h();
         let Some(ask) = &self.ask else { return Ok(()) };
         let g = &self.gfx;
-        let a = fade(ask.born);
         let w = 460.0 * s;
         let pad = 18.0 * s;
         let (x, y) = match ask.pos {
@@ -1543,10 +1492,10 @@ impl Board {
         };
         let inner = w - 2.0 * pad;
 
-        let title = ask.title.as_deref().map(|t| g.layout(t, &self.fmt.title, inner)).transpose()?;
-        let q = g.layout(&ask.question, &self.fmt.question, inner)?;
-        let (_, qh) = metrics(&q);
-        let th = title.as_ref().map(|t| metrics(t).1 + 6.0 * s).unwrap_or(0.0);
+        let title = ask.title.as_deref().map(|t| g.text(t, &self.fmt.title, inner)).transpose()?;
+        let question = g.text(&ask.question, &self.fmt.question, inner)?;
+        let (_, qh) = question.size();
+        let th = title.as_ref().map(|t| t.size().1 + 6.0 * s).unwrap_or(0.0);
 
         // Lay buttons out in rows.
         let bh = 36.0 * s;
@@ -1555,8 +1504,8 @@ impl Board {
         let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new()];
         let mut row_w = 0.0;
         for (i, o) in ask.options.iter().enumerate() {
-            let l = g.layout(o, &self.fmt.button, inner - 28.0 * s)?;
-            let bw = (metrics(&l).0 + 28.0 * s).min(inner);
+            let l = g.text(o, &self.fmt.button, inner - 28.0 * s)?;
+            let bw = (l.size().0 + 28.0 * s).min(inner);
             if row_w > 0.0 && row_w + gap + bw > inner {
                 rows.push(Vec::new());
                 row_w = 0.0;
@@ -1567,42 +1516,53 @@ impl Board {
         }
         let buttons_h = rows.len() as f32 * bh + (rows.len() as f32 - 1.0) * gap;
         let h = pad + th + qh + 16.0 * s + buttons_h + pad;
-        let rect = [x, y, x + w, y + h];
-        self.panel(&rect, 14.0 * s, a);
-        // A question must stay readable over anything, so it is fully opaque unlike boxes.
-        g.fill_rr(&rect, 14.0 * s, with_alpha(D2D1_COLOR_F { a: 1.0, ..bg() }, a));
-        g.stroke_rr(&rect, 14.0 * s, with_alpha(blue(), 0.55 * a), 1.5 * s);
-        let mut cy = y + pad;
-        if let Some(t) = &title {
-            g.draw_layout(t, x + pad, cy, with_alpha(muted(), a));
-            cy += th;
-        }
-        g.draw_layout(&q, x + pad, cy, with_alpha(text(), a));
-        cy += qh + 16.0 * s;
-
-        let mut rects = vec![[0.0; 4]; ask.options.len()];
+        let mut buttons = vec![[0.0; 4]; ask.options.len()];
+        let mut cy = y + pad + th + qh + 16.0 * s;
         for row in &rows {
             let mut bx = x + pad;
             for &(i, bw) in row {
-                let r = [bx, cy, bx + bw, cy + bh];
-                let hover = ask.hover == Some(i);
-                if i == 0 {
-                    g.fill_rr(&r, 9.0 * s, with_alpha(blue(), if hover { 1.0 } else { 0.88 } * a));
-                } else {
-                    g.fill_rr(&r, 9.0 * s, rgba(255, 255, 255, if hover { 0.16 } else { 0.08 } * a));
-                    g.stroke_rr(&r, 9.0 * s, with_alpha(border(), a * 1.5), 1.0);
-                }
-                let (lw, lh) = metrics(&labels[i]);
-                g.draw_layout(&labels[i], bx + (bw - lw) / 2.0, cy + (bh - lh) / 2.0, with_alpha(text(), a));
-                rects[i] = r;
+                buttons[i] = [bx, cy, bx + bw, cy + bh];
                 bx += bw + gap;
             }
             cy += bh + gap;
         }
+        let laid = AskLayout { rect: [x, y, x + w, y + h], buttons, title, question, labels };
         if let Some(ask) = &mut self.ask {
-            ask.rect = rect;
-            ask.buttons = rects;
+            ask.laid = Some(laid);
         }
         Ok(())
+    }
+
+    fn draw_ask(&self) {
+        let Some(ask) = &self.ask else { return };
+        let Some(l) = &ask.laid else { return };
+        let s = self.s();
+        let g = &self.gfx;
+        let a = fade(ask.born);
+        let pad = 18.0 * s;
+        let rect = l.rect;
+        let (x, y) = (rect[0], rect[1]);
+        self.panel(&rect, 14.0 * s, a);
+        // A question must stay readable over anything, so it is fully opaque unlike boxes.
+        g.fill_rr(&rect, 14.0 * s, with_alpha(Color { a: 1.0, ..bg() }, a));
+        g.stroke_rr(&rect, 14.0 * s, with_alpha(blue(), 0.55 * a), 1.5 * s);
+        let mut cy = y + pad;
+        if let Some(t) = &l.title {
+            g.draw_text(t, x + pad, cy, with_alpha(muted(), a));
+            cy += t.size().1 + 6.0 * s;
+        }
+        g.draw_text(&l.question, x + pad, cy, with_alpha(text(), a));
+        for (i, r) in l.buttons.iter().enumerate() {
+            let hover = ask.hover == Some(i);
+            if i == 0 {
+                g.fill_rr(r, 9.0 * s, with_alpha(blue(), if hover { 1.0 } else { 0.88 } * a));
+            } else {
+                g.fill_rr(r, 9.0 * s, rgba(255, 255, 255, if hover { 0.16 } else { 0.08 } * a));
+                g.stroke_rr(r, 9.0 * s, with_alpha(border(), a * 1.5), 1.0);
+            }
+            let (lw, lh) = l.labels[i].size();
+            let (bw, bh) = (r[2] - r[0], r[3] - r[1]);
+            g.draw_text(&l.labels[i], r[0] + (bw - lw) / 2.0, r[1] + (bh - lh) / 2.0, with_alpha(text(), a));
+        }
     }
 }

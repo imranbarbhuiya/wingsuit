@@ -21,42 +21,64 @@ use windows::{
 
 use windows_numerics::Vector2;
 
-use crate::util::wide;
+use crate::shared::{Color, FontSpec, Layer, Rect, Weight};
 
-pub type Rect = [f32; 4]; // left, top, right, bottom
+type Res<T> = std::result::Result<T, String>;
 
-pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a }
+fn err(e: windows::core::Error) -> String {
+    e.message().to_string()
 }
 
-pub fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { a: c.a * a, ..c }
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
 }
 
-pub fn parse_hex(s: &str) -> Option<D2D1_COLOR_F> {
-    let h = s.trim().trim_start_matches('#');
-    if h.len() != 6 {
-        return None;
-    }
-    let v = u32::from_str_radix(h, 16).ok()?;
-    Some(rgba((v >> 16) as u8, (v >> 8) as u8, v as u8, 1.0))
-}
-
-pub fn contains(r: &Rect, x: f32, y: f32) -> bool {
-    x >= r[0] && x < r[2] && y >= r[1] && y < r[3]
+fn d2c(c: Color) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a: c.a }
 }
 
 fn d2r(r: &Rect) -> D2D_RECT_F {
     D2D_RECT_F { left: r[0], top: r[1], right: r[2], bottom: r[3] }
 }
 
-/// Two drawing layers. Web views are composited between them, so anything drawn on `Top`
-/// (asks, pointer, annotations, status) stays above html boxes.
-#[derive(Clone, Copy)]
-pub enum Layer {
-    Base,
-    Top,
+pub struct Font(IDWriteTextFormat);
+
+/// A laid-out run of text with a maximum width.
+pub struct Text(IDWriteTextLayout);
+
+impl Text {
+    pub fn size(&self) -> (f32, f32) {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = self.0.GetMetrics(&mut m);
+        }
+        (m.widthIncludingTrailingWhitespace, m.height)
+    }
+
+    pub fn no_wrap(&mut self) {
+        unsafe {
+            let _ = self.0.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+    }
+
+    /// `start`/`len` are UTF-16 code units.
+    pub fn bold(&mut self, start: u32, len: u32) {
+        unsafe {
+            let _ = self.0.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_RANGE { startPosition: start, length: len });
+        }
+    }
+
+    pub fn mono(&mut self, start: u32, len: u32) {
+        unsafe {
+            let _ = self.0.SetFontFamilyName(
+                windows::core::w!("Consolas"),
+                DWRITE_TEXT_RANGE { startPosition: start, length: len },
+            );
+        }
+    }
 }
+
+pub struct Bitmap(ID2D1Bitmap1);
 
 pub struct Gfx {
     pub d2d: ID2D1Factory1,
@@ -71,8 +93,8 @@ pub struct Gfx {
     pub dwrite: IDWriteFactory,
     pub wic: IWICImagingFactory,
     brush: ID2D1SolidColorBrush,
-    pub width: u32,
-    pub height: u32,
+    width: u32,
+    height: u32,
 }
 
 impl Gfx {
@@ -118,25 +140,43 @@ impl Gfx {
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            let brush = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)?;
+            let brush = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
 
             Ok(Self { d2d, dc, swap, top_swap, dcomp, _target: target, root, top, dwrite, wic, brush, width, height })
         }
     }
 
-    pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+    pub fn width(&self) -> f32 {
+        self.width as f32
+    }
+
+    pub fn height(&self) -> f32 {
+        self.height as f32
+    }
+
+    pub fn resize(&mut self, width: f32, height: f32) -> Res<()> {
+        let (width, height) = (width as u32, height as u32);
         if width == self.width && height == self.height {
             return Ok(());
         }
         unsafe {
             self.dc.SetTarget(None);
-            self.swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
-            self.top_swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+            self.swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).map_err(err)?;
+            self.top_swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).map_err(err)?;
         }
         self.width = width;
         self.height = height;
         Ok(())
     }
+
+    /// Windows draws each frame right away into the swap chains.
+    pub fn immediate(&self) -> bool {
+        true
+    }
+
+    pub fn invalidate(&self) {}
+
+    pub fn invalidate_rect(&self, _layer: Layer, _r: Rect) {}
 
     fn chain(&self, layer: Layer) -> &IDXGISwapChain1 {
         match layer {
@@ -145,7 +185,11 @@ impl Gfx {
         }
     }
 
-    pub fn begin(&self, layer: Layer) -> Result<()> {
+    pub fn begin(&self, layer: Layer) -> Res<()> {
+        self.begin_inner(layer).map_err(err)
+    }
+
+    fn begin_inner(&self, layer: Layer) -> Result<()> {
         unsafe {
             let surface: IDXGISurface = self.chain(layer).GetBuffer(0)?;
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -161,66 +205,67 @@ impl Gfx {
             let bitmap = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
             self.dc.SetTarget(&bitmap);
             self.dc.BeginDraw();
-            self.dc.Clear(Some(&rgba(0, 0, 0, 0.0)));
+            self.dc.Clear(Some(&D2D1_COLOR_F::default()));
         }
         Ok(())
     }
 
-    pub fn end(&self, layer: Layer) -> Result<()> {
+    pub fn end(&self, layer: Layer) -> Res<()> {
         unsafe {
-            self.dc.EndDraw(None, None)?;
+            let drawn = self.dc.EndDraw(None, None);
             self.dc.SetTarget(None);
-            self.chain(layer).Present(1, DXGI_PRESENT(0)).ok()?;
+            drawn.map_err(err)?;
+            self.chain(layer).Present(1, DXGI_PRESENT(0)).ok().map_err(err)?;
         }
         Ok(())
     }
 
-    pub fn commit(&self) -> Result<()> {
-        unsafe { self.dcomp.Commit() }
+    pub fn commit(&self) -> Res<()> {
+        unsafe { self.dcomp.Commit() }.map_err(err)
     }
 
-    pub fn fill_rr(&self, r: &Rect, radius: f32, color: D2D1_COLOR_F) {
+    pub fn fill_rr(&self, r: &Rect, radius: f32, color: Color) {
         unsafe {
-            self.brush.SetColor(&color);
+            self.brush.SetColor(&d2c(color));
             let rr = D2D1_ROUNDED_RECT { rect: d2r(r), radiusX: radius, radiusY: radius };
             self.dc.FillRoundedRectangle(&rr, &self.brush);
         }
     }
 
-    pub fn stroke_rr(&self, r: &Rect, radius: f32, color: D2D1_COLOR_F, width: f32) {
+    pub fn stroke_rr(&self, r: &Rect, radius: f32, color: Color, width: f32) {
         unsafe {
-            self.brush.SetColor(&color);
+            self.brush.SetColor(&d2c(color));
             let rr = D2D1_ROUNDED_RECT { rect: d2r(r), radiusX: radius, radiusY: radius };
             self.dc.DrawRoundedRectangle(&rr, &self.brush, width, None);
         }
     }
 
-    pub fn fill_rect(&self, r: &Rect, color: D2D1_COLOR_F) {
+    pub fn fill_rect(&self, r: &Rect, color: Color) {
         unsafe {
-            self.brush.SetColor(&color);
+            self.brush.SetColor(&d2c(color));
             self.dc.FillRectangle(&d2r(r), &self.brush);
         }
     }
 
-    pub fn fill_ellipse(&self, cx: f32, cy: f32, rx: f32, ry: f32, color: D2D1_COLOR_F) {
+    pub fn fill_ellipse(&self, cx: f32, cy: f32, rx: f32, ry: f32, color: Color) {
         unsafe {
-            self.brush.SetColor(&color);
+            self.brush.SetColor(&d2c(color));
             let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: rx, radiusY: ry };
             self.dc.FillEllipse(&e, &self.brush);
         }
     }
 
-    pub fn stroke_ellipse(&self, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F, width: f32) {
+    pub fn stroke_ellipse(&self, cx: f32, cy: f32, r: f32, color: Color, width: f32) {
         unsafe {
-            self.brush.SetColor(&color);
+            self.brush.SetColor(&d2c(color));
             let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r };
             self.dc.DrawEllipse(&e, &self.brush, width, None);
         }
     }
 
-    pub fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: D2D1_COLOR_F, width: f32) {
+    pub fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, width: f32) {
         unsafe {
-            self.brush.SetColor(&color);
+            self.brush.SetColor(&d2c(color));
             self.dc.DrawLine(
                 Vector2 { X: x1, Y: y1 },
                 Vector2 { X: x2, Y: y2 },
@@ -232,7 +277,11 @@ impl Gfx {
     }
 
     /// Closed polygon, filled and optionally outlined.
-    pub fn polygon(&self, pts: &[(f32, f32)], fill: D2D1_COLOR_F, outline: Option<(D2D1_COLOR_F, f32)>) -> Result<()> {
+    pub fn polygon(&self, pts: &[(f32, f32)], fill: Color, outline: Option<(Color, f32)>) -> Res<()> {
+        self.polygon_inner(pts, fill, outline).map_err(err)
+    }
+
+    fn polygon_inner(&self, pts: &[(f32, f32)], fill: Color, outline: Option<(Color, f32)>) -> Result<()> {
         unsafe {
             let geo = self.d2d.CreatePathGeometry()?;
             let sink = geo.Open()?;
@@ -242,42 +291,52 @@ impl Gfx {
             }
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close()?;
-            self.brush.SetColor(&fill);
+            self.brush.SetColor(&d2c(fill));
             self.dc.FillGeometry(&geo, &self.brush, None);
             if let Some((c, w)) = outline {
-                self.brush.SetColor(&c);
+                self.brush.SetColor(&d2c(c));
                 self.dc.DrawGeometry(&geo, &self.brush, w, None);
             }
         }
         Ok(())
     }
 
-    pub fn text_format(&self, family: &str, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
-        let family = wide(&format!("{family}\0"));
+    pub fn font(&self, spec: FontSpec) -> Res<Font> {
+        let family = wide(if spec.mono { "Consolas\0" } else { "Segoe UI\0" });
+        let weight = match spec.weight {
+            Weight::Normal => DWRITE_FONT_WEIGHT_NORMAL,
+            Weight::Medium => DWRITE_FONT_WEIGHT_MEDIUM,
+            Weight::Semibold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        };
         unsafe {
-            self.dwrite.CreateTextFormat(
-                PCWSTR(family.as_ptr()),
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size,
-                windows::core::w!("en-us"),
-            )
+            let f = self
+                .dwrite
+                .CreateTextFormat(
+                    PCWSTR(family.as_ptr()),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    spec.size,
+                    windows::core::w!("en-us"),
+                )
+                .map_err(err)?;
+            f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).map_err(err)?;
+            Ok(Font(f))
         }
     }
 
-    pub fn layout(&self, text: &str, fmt: &IDWriteTextFormat, max_w: f32) -> Result<IDWriteTextLayout> {
+    pub fn text(&self, text: &str, font: &Font, max_w: f32) -> Res<Text> {
         let w = wide(text);
-        unsafe { self.dwrite.CreateTextLayout(&w, fmt, max_w.max(1.0), 100_000.0) }
+        unsafe { self.dwrite.CreateTextLayout(&w, &font.0, max_w.max(1.0), 100_000.0) }.map(Text).map_err(err)
     }
 
-    pub fn draw_layout(&self, layout: &IDWriteTextLayout, x: f32, y: f32, color: D2D1_COLOR_F) {
+    pub fn draw_text(&self, text: &Text, x: f32, y: f32, color: Color) {
         unsafe {
-            self.brush.SetColor(&color);
+            self.brush.SetColor(&d2c(color));
             self.dc.DrawTextLayout(
                 Vector2 { X: x, Y: y },
-                layout,
+                &text.0,
                 &self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
@@ -292,10 +351,10 @@ impl Gfx {
         unsafe { self.dc.PopAxisAlignedClip() }
     }
 
-    pub fn draw_bitmap(&self, bmp: &ID2D1Bitmap1, dest: &Rect, opacity: f32) {
+    pub fn draw_bitmap(&self, bmp: &Bitmap, dest: &Rect, opacity: f32) {
         unsafe {
             self.dc.DrawBitmap(
-                bmp,
+                &bmp.0,
                 Some(&d2r(dest)),
                 opacity,
                 D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
@@ -306,7 +365,11 @@ impl Gfx {
     }
 
     /// Decodes PNG/JPEG/GIF/BMP bytes into a premultiplied bitmap on this device.
-    pub fn decode_image(&self, bytes: &[u8]) -> Result<(ID2D1Bitmap1, u32, u32)> {
+    pub fn decode_image(&self, bytes: &[u8]) -> Res<(Bitmap, u32, u32)> {
+        self.decode_inner(bytes).map(|(b, w, h)| (Bitmap(b), w, h)).map_err(err)
+    }
+
+    fn decode_inner(&self, bytes: &[u8]) -> Result<(ID2D1Bitmap1, u32, u32)> {
         unsafe {
             let stream = self.wic.CreateStream()?;
             stream.InitializeFromMemory(bytes)?;

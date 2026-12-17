@@ -17,11 +17,16 @@ pub struct Cmd {
     pub reply: mpsc::Sender<ToolResult>,
 }
 
-const INSTRUCTIONS: &str = "wingsuit draws a transparent, always-on-top board over the user's Windows desktop. \
+fn instructions() -> String {
+    format!(
+        "wingsuit draws a transparent, always-on-top board over the user's {}. \
 Use it to show rich information (markdown, images, HTML), point at things, annotate regions, show a status pill and ask the user \
-to pick an option. All coordinates are physical screen pixels, the same space as board_screenshot at scale 1 and as desktop \
-automation tools such as cua-driver. Boxes without x/y stack in a column at the top right. The board is click-through except box \
-title bars (drag, close) and boxes marked interactive. Prefer updating a box by id over creating new ones.";
+to pick an option. All coordinates are {}. Boxes without x/y stack in a column at the top right. The board is click-through \
+except box title bars (drag, close) and boxes marked interactive. Prefer updating a box by id over creating new ones.",
+        crate::platform::DESKTOP,
+        crate::platform::COORDS,
+    )
+}
 
 pub fn serve(port: u16, token: String, tx: mpsc::Sender<Cmd>, wake: fn()) {
     let addr = format!("127.0.0.1:{port}");
@@ -132,7 +137,7 @@ fn dispatch(msg: &Value, tx: &mpsc::Sender<Cmd>, wake: fn()) -> Option<Value> {
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": false}},
                     "serverInfo": {"name": "wingsuit", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": INSTRUCTIONS,
+                    "instructions": instructions(),
                 }),
             )
         }
@@ -179,10 +184,10 @@ fn tool_error(msg: &str) -> Value {
 
 fn tools() -> Vec<Value> {
     let geometry = json!({
-        "x": {"type": "number", "description": "Left edge in screen pixels. Omit x and y to stack at the top right."},
-        "y": {"type": "number", "description": "Top edge in screen pixels."},
-        "width": {"type": "number", "description": "Width in pixels. Defaults: markdown 400, image 440, html 540 (scaled by DPI)."},
-        "height": {"type": "number", "description": "Height in pixels. Markdown and image boxes size themselves when omitted."},
+        "x": {"type": "number", "description": "Left edge in screen coordinates. Omit x and y to stack at the top right."},
+        "y": {"type": "number", "description": "Top edge in screen coordinates."},
+        "width": {"type": "number", "description": "Width. Defaults: markdown 400, image 440, html 540 (scaled by DPI on Windows)."},
+        "height": {"type": "number", "description": "Height. Markdown and image boxes size themselves when omitted."},
     });
     let mut box_props = json!({
         "id": {"type": "string", "description": "Stable id. Reusing an id replaces that box."},
@@ -222,8 +227,8 @@ fn tools() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {
                 "text": {"type": "string"},
                 "state": {"type": "string", "enum": ["idle", "listening", "thinking", "working", "waiting", "done", "error"], "default": "working"},
-                "x": {"type": "number", "description": "Horizontal centre of the pill in screen pixels. Kept for later updates until changed."},
-                "y": {"type": "number", "description": "Top of the pill in screen pixels. Kept for later updates until changed."},
+                "x": {"type": "number", "description": "Horizontal centre of the pill in screen coordinates. Kept for later updates until changed."},
+                "y": {"type": "number", "description": "Top of the pill in screen coordinates. Kept for later updates until changed."},
             }, "required": ["text"]},
         }),
         json!({
@@ -258,8 +263,8 @@ fn tools() -> Vec<Value> {
                 "options": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 6},
                 "title": {"type": "string"},
                 "timeout_seconds": {"type": "number", "default": 120},
-                "x": {"type": "number", "description": "Left edge in screen pixels. Omit x and y to centre it near the top."},
-                "y": {"type": "number", "description": "Top edge in screen pixels."},
+                "x": {"type": "number", "description": "Left edge in screen coordinates. Omit x and y to centre it near the top."},
+                "y": {"type": "number", "description": "Top edge in screen coordinates."},
             }, "required": ["question", "options"]},
         }),
         json!({

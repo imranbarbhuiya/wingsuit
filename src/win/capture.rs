@@ -9,14 +9,7 @@ use windows::{
     core::Result,
 };
 
-pub struct Shot {
-    pub png: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-    pub screen_width: u32,
-    pub screen_height: u32,
-    pub origin: (i32, i32),
-}
+use crate::shared::Shot;
 
 pub fn virtual_screen() -> (i32, i32, i32, i32) {
     unsafe {

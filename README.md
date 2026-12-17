@@ -64,10 +64,10 @@ On the same machine, use Streamable HTTP at `http://127.0.0.1:8765/mcp` with
 | `board_show` | Show a `markdown`, `image` (base64, data URL or file path) or `html` (fragment, document or URL) box. Without `x`/`y` boxes stack at the top right. Options: `title`, `width`, `height`, `interactive`, `ttl_seconds`, `accent`. |
 | `board_update` | Change fields of an existing box by `id`. |
 | `board_remove`, `board_clear` | Remove one item or everything. |
-| `board_status` | Status pill at the top centre with a state colour (`listening`, `thinking`, `working`, `waiting`, `done`, `error`). |
+| `board_status` | Status pill with a state colour (`listening`, `thinking`, `working`, `waiting`, `done`, `error`), at the top centre or at a given `x`/`y`. |
 | `board_point` | Agent pointer with a caption that glides to a screen point. |
 | `board_annotate` | Highlight rectangle or arrow with a label. |
-| `board_ask` | Ask the user to pick an option and wait for the answer (or `timeout`). |
+| `board_ask` | Ask the user to pick an option and wait for the answer (or `timeout`), centred near the top or at a given `x`/`y`. Asks, the pointer and annotations always draw above html boxes. |
 | `board_screenshot` | PNG of the screen with or without the board, with the scale to map back to screen pixels. |
 | `board_info` | Screen size, DPI scale, items, and boxes the user closed. |
 | `board_config` | Show/hide the board, toggle hiding it from screen capture. |

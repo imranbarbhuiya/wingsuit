@@ -6,12 +6,12 @@ use std::cell::RefCell;
 
 use webview2_com::{
     CreateCoreWebView2CompositionControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    Microsoft::Web::WebView2::Win32::*,
+    Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
 };
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
-        Graphics::DirectComposition::{IDCompositionDevice, IDCompositionVisual},
+        Graphics::DirectComposition::{IDCompositionDevice, IDCompositionEffectGroup, IDCompositionVisual},
         UI::WindowsAndMessaging::PostMessageW,
     },
     core::{HSTRING, Interface, PCWSTR, Result},
@@ -29,6 +29,8 @@ pub enum EnvState {
 pub enum WebEvent {
     Env(std::result::Result<ICoreWebView2Environment, String>),
     Controller(String, std::result::Result<ICoreWebView2CompositionController, String>),
+    /// A box's page finished its navigation, so it has something to show.
+    Loaded(String),
 }
 
 thread_local! {
@@ -93,18 +95,26 @@ pub struct Web {
     pub visual: IDCompositionVisual,
     pub size: (i32, i32),
     pub offset: (f32, f32),
+    effect: IDCompositionEffectGroup,
+    opacity: f32,
 }
 
 impl Web {
     pub fn attach(
+        id: String,
         comp: ICoreWebView2CompositionController,
         dcomp: &IDCompositionDevice,
         root: &IDCompositionVisual,
+        top: &IDCompositionVisual,
     ) -> Result<Self> {
         unsafe {
             let visual = dcomp.CreateVisual()?;
-            // insertAbove=false with no reference puts the visual above all siblings.
-            root.AddVisual(&visual, false, None::<&IDCompositionVisual>)?;
+            // Hidden until the box fades in, so a half-loaded page never shows without its box.
+            let effect = dcomp.CreateEffectGroup()?;
+            effect.SetOpacity2(0.0)?;
+            visual.SetEffect(&effect)?;
+            // Just below the board's top layer: above box backgrounds, under asks and the pointer.
+            root.AddVisual(&visual, false, top)?;
             comp.SetRootVisualTarget(&visual)?;
             let ctrl: ICoreWebView2Controller = comp.cast()?;
             if let Ok(c2) = ctrl.cast::<ICoreWebView2Controller2>() {
@@ -117,7 +127,13 @@ impl Web {
             settings.SetIsStatusBarEnabled(false)?;
             settings.SetAreDevToolsEnabled(false)?;
             settings.SetIsZoomControlEnabled(false)?;
-            Ok(Self { comp, ctrl, view, visual, size: (0, 0), offset: (f32::NAN, f32::NAN) })
+            let loaded = NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+                push(WebEvent::Loaded(id.clone()));
+                Ok(())
+            }));
+            let mut token = 0i64;
+            view.add_NavigationCompleted(&loaded, &mut token)?;
+            Ok(Self { comp, ctrl, view, visual, size: (0, 0), offset: (f32::NAN, f32::NAN), effect, opacity: 0.0 })
         }
     }
 
@@ -132,8 +148,12 @@ impl Web {
         }
     }
 
-    pub fn place(&mut self, x: f32, y: f32, w: i32, h: i32) -> Result<()> {
+    pub fn place(&mut self, x: f32, y: f32, w: i32, h: i32, opacity: f32) -> Result<()> {
         unsafe {
+            if self.opacity != opacity {
+                self.effect.SetOpacity2(opacity)?;
+                self.opacity = opacity;
+            }
             if self.offset != (x, y) {
                 self.visual.SetOffsetX2(x)?;
                 self.visual.SetOffsetY2(y)?;

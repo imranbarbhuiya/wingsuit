@@ -38,6 +38,8 @@ use crate::{
 const ANIM_TIMER: usize = 1;
 const HOUSE_TIMER: usize = 2;
 const FADE: Duration = Duration::from_millis(160);
+/// An html box that is still loading shows a "Loading…" placeholder only after this long.
+const SHOW_LOADING_AFTER: Duration = Duration::from_millis(1500);
 const GLIDE: Duration = Duration::from_millis(260);
 
 fn bg() -> D2D1_COLOR_F { rgba(22, 24, 30, 0.94) }
@@ -148,6 +150,9 @@ struct Item {
     err: Option<String>,
     web: Option<Web>,
     web_pending: bool,
+    /// Html boxes stay hidden until their page has loaded (or SHOW_LOADING_AFTER passes).
+    loaded: bool,
+    created: Instant,
 }
 
 impl Item {
@@ -175,7 +180,13 @@ impl Item {
             err: None,
             web: None,
             web_pending: false,
+            loaded: kind != Kind::Html,
+            created: Instant::now(),
         }
+    }
+
+    fn shown(&self) -> bool {
+        self.loaded || self.err.is_some() || self.created.elapsed() >= SHOW_LOADING_AFTER
     }
 
     fn rect(&self) -> Rect {
@@ -247,6 +258,8 @@ struct Status {
     text: String,
     state: String,
     born: Instant,
+    /// Client-space centre x and top y; None keeps the default top-centre spot.
+    pos: (Option<f32>, Option<f32>),
 }
 
 struct Ask {
@@ -259,6 +272,8 @@ struct Ask {
     hover: Option<usize>,
     rect: Rect,
     buttons: Vec<Rect>,
+    /// Client-space top-left; None centres it near the top.
+    pos: Option<(f32, f32)>,
 }
 
 struct Formats {
@@ -679,11 +694,15 @@ impl Board {
             self.status = None;
         } else {
             let state = string(a, "state").unwrap_or_else(|| "working".into());
-            let born = match &self.status {
-                Some(s) => s.born,
-                None => Instant::now(),
+            let (born, prev) = match &self.status {
+                Some(s) => (s.born, s.pos),
+                None => (Instant::now(), (None, None)),
             };
-            self.status = Some(Status { text, state, born });
+            let pos = (
+                num(a, "x").map(|x| x - self.origin.0 as f32).or(prev.0),
+                num(a, "y").map(|y| y - self.origin.1 as f32).or(prev.1),
+            );
+            self.status = Some(Status { text, state, born, pos });
         }
         text_result(json!({"ok": true}))
     }
@@ -761,6 +780,10 @@ impl Board {
             hover: None,
             rect: [0.0; 4],
             buttons: Vec::new(),
+            pos: match (num(a, "x"), num(a, "y")) {
+                (Some(x), Some(y)) => Some(self.to_client(x, y)),
+                _ => None,
+            },
         });
         None
     }
@@ -869,7 +892,7 @@ impl Board {
                         }
                         continue;
                     };
-                    match Web::attach(comp, &self.gfx.dcomp, &self.gfx.root) {
+                    match Web::attach(id.clone(), comp, &self.gfx.dcomp, &self.gfx.root, &self.gfx.top) {
                         Ok(w) => {
                             let it = &mut self.items[idx];
                             if let Err(e) = w.load(&it.content) {
@@ -882,6 +905,14 @@ impl Board {
                     }
                 }
                 WebEvent::Controller(id, Err(e)) => self.web_failed(&id, e),
+                WebEvent::Loaded(id) => {
+                    if let Some(it) = self.items.iter_mut().find(|i| i.id == id && !i.loaded) {
+                        if !it.shown() {
+                            it.born = Instant::now(); // fade in from here, not from creation
+                        }
+                        it.loaded = true;
+                    }
+                }
             }
         }
         self.render();
@@ -954,7 +985,7 @@ impl Board {
 
     fn animating(&self) -> bool {
         let fresh = |b: Instant| b.elapsed() < FADE;
-        self.items.iter().any(|i| fresh(i.born))
+        self.items.iter().any(|i| fresh(i.born) || !i.shown())
             || self.marks.iter().any(|m| fresh(m.born))
             || self.ask.as_ref().is_some_and(|a| fresh(a.born))
             || self.pointer.as_ref().is_some_and(|p| p.start.elapsed() < GLIDE)
@@ -1229,8 +1260,9 @@ impl Board {
 
         for it in self.items.iter_mut() {
             let r = it.web_rect(s);
+            let opacity = if it.shown() { fade(it.born) } else { 0.0 };
             if let Some(w) = &mut it.web {
-                if let Err(e) = w.place(r[0], r[1], (r[2] - r[0]) as i32, (r[3] - r[1]) as i32) {
+                if let Err(e) = w.place(r[0], r[1], (r[2] - r[0]) as i32, (r[3] - r[1]) as i32, opacity) {
                     log(format!("webview place: {e}"));
                 }
             }
@@ -1244,6 +1276,7 @@ impl Board {
         let mut out: Vec<Rect> = self
             .items
             .iter()
+            .filter(|i| i.shown())
             .map(|i| shift(if i.interactive { i.rect() } else { i.bar_rect(s) }))
             .collect();
         if let Some(a) = &self.ask {
@@ -1268,17 +1301,20 @@ impl Board {
     }
 
     fn draw(&mut self) -> Result<()> {
-        self.gfx.begin()?;
+        self.gfx.begin(Layer::Base)?;
         for i in 0..self.items.len() {
             self.draw_item(i)?;
         }
+        self.gfx.end(Layer::Base)?;
+        self.gfx.begin(Layer::Top)?;
         for m in &self.marks {
             self.draw_mark(m)?;
         }
         self.draw_ask()?;
         self.draw_pointer()?;
         self.draw_status()?;
-        self.gfx.end()
+        self.gfx.end(Layer::Top)?;
+        self.gfx.commit()
     }
 
     fn panel(&self, r: &Rect, radius: f32, a: f32) {
@@ -1294,6 +1330,9 @@ impl Board {
         let s = self.s();
         let g = &self.gfx;
         let it = &self.items[idx];
+        if !it.shown() {
+            return Ok(());
+        }
         let a = fade(it.born);
         let r = it.rect();
         self.panel(&r, 12.0 * s, a);
@@ -1473,8 +1512,9 @@ impl Board {
         let (tw, th) = metrics(&l);
         let h = 34.0 * s;
         let w = tw + 46.0 * s;
-        let x = (self.screen_w() - w) / 2.0;
-        let y = 10.0 * s;
+        let cx = st.pos.0.unwrap_or(self.screen_w() / 2.0);
+        let x = (cx - w / 2.0).clamp(0.0, (self.screen_w() - w).max(0.0));
+        let y = st.pos.1.unwrap_or(10.0 * s).clamp(0.0, (self.screen_h() - h).max(0.0));
         let r = [x, y, x + w, y + h];
         self.panel(&r, h / 2.0, a);
         let color = state_color(&st.state);
@@ -1497,8 +1537,10 @@ impl Board {
         let a = fade(ask.born);
         let w = 460.0 * s;
         let pad = 18.0 * s;
-        let x = (sw - w) / 2.0;
-        let y = sh * 0.18;
+        let (x, y) = match ask.pos {
+            Some((x, y)) => (x.clamp(0.0, (sw - w).max(0.0)), y.clamp(0.0, sh * 0.85)),
+            None => ((sw - w) / 2.0, sh * 0.18),
+        };
         let inner = w - 2.0 * pad;
 
         let title = ask.title.as_deref().map(|t| g.layout(t, &self.fmt.title, inner)).transpose()?;
@@ -1527,6 +1569,8 @@ impl Board {
         let h = pad + th + qh + 16.0 * s + buttons_h + pad;
         let rect = [x, y, x + w, y + h];
         self.panel(&rect, 14.0 * s, a);
+        // A question must stay readable over anything, so it is fully opaque unlike boxes.
+        g.fill_rr(&rect, 14.0 * s, with_alpha(D2D1_COLOR_F { a: 1.0, ..bg() }, a));
         g.stroke_rr(&rect, 14.0 * s, with_alpha(blue(), 0.55 * a), 1.5 * s);
         let mut cy = y + pad;
         if let Some(t) = &title {

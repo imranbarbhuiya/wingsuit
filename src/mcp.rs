@@ -218,10 +218,12 @@ fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "board_status",
-            "description": "Show a status pill at the top centre. An empty text hides it.",
+            "description": "Show a status pill, at the top centre unless placed. An empty text hides it.",
             "inputSchema": {"type": "object", "properties": {
                 "text": {"type": "string"},
                 "state": {"type": "string", "enum": ["idle", "listening", "thinking", "working", "waiting", "done", "error"], "default": "working"},
+                "x": {"type": "number", "description": "Horizontal centre of the pill in screen pixels. Kept for later updates until changed."},
+                "y": {"type": "number", "description": "Top of the pill in screen pixels. Kept for later updates until changed."},
             }, "required": ["text"]},
         }),
         json!({
@@ -256,6 +258,8 @@ fn tools() -> Vec<Value> {
                 "options": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 6},
                 "title": {"type": "string"},
                 "timeout_seconds": {"type": "number", "default": 120},
+                "x": {"type": "number", "description": "Left edge in screen pixels. Omit x and y to centre it near the top."},
+                "y": {"type": "number", "description": "Top edge in screen pixels."},
             }, "required": ["question", "options"]},
         }),
         json!({

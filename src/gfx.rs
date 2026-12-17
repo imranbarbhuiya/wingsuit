@@ -50,13 +50,24 @@ fn d2r(r: &Rect) -> D2D_RECT_F {
     D2D_RECT_F { left: r[0], top: r[1], right: r[2], bottom: r[3] }
 }
 
+/// Two drawing layers. Web views are composited between them, so anything drawn on `Top`
+/// (asks, pointer, annotations, status) stays above html boxes.
+#[derive(Clone, Copy)]
+pub enum Layer {
+    Base,
+    Top,
+}
+
 pub struct Gfx {
     pub d2d: ID2D1Factory1,
     pub dc: ID2D1DeviceContext,
-    pub swap: IDXGISwapChain1,
+    swap: IDXGISwapChain1,
+    top_swap: IDXGISwapChain1,
     pub dcomp: IDCompositionDevice,
     _target: IDCompositionTarget,
     pub root: IDCompositionVisual,
+    /// The visual hosting the top layer; web views are inserted just below it.
+    pub top: IDCompositionVisual,
     pub dwrite: IDWriteFactory,
     pub wic: IWICImagingFactory,
     brush: ID2D1SolidColorBrush,
@@ -90,6 +101,7 @@ impl Gfx {
 
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let swap = factory.CreateSwapChainForComposition(&d3d, &swap_desc(width, height), None)?;
+            let top_swap = factory.CreateSwapChainForComposition(&d3d, &swap_desc(width, height), None)?;
 
             let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
             let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
@@ -97,6 +109,10 @@ impl Gfx {
             let content = dcomp.CreateVisual()?;
             content.SetContent(&swap)?;
             root.AddVisual(&content, false, None::<&IDCompositionVisual>)?;
+            let top = dcomp.CreateVisual()?;
+            top.SetContent(&top_swap)?;
+            // insertAbove=false with no reference puts it above all siblings.
+            root.AddVisual(&top, false, None::<&IDCompositionVisual>)?;
             target.SetRoot(&root)?;
             dcomp.Commit()?;
 
@@ -104,7 +120,7 @@ impl Gfx {
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let brush = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)?;
 
-            Ok(Self { d2d, dc, swap, dcomp, _target: target, root, dwrite, wic, brush, width, height })
+            Ok(Self { d2d, dc, swap, top_swap, dcomp, _target: target, root, top, dwrite, wic, brush, width, height })
         }
     }
 
@@ -115,15 +131,23 @@ impl Gfx {
         unsafe {
             self.dc.SetTarget(None);
             self.swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+            self.top_swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
         }
         self.width = width;
         self.height = height;
         Ok(())
     }
 
-    pub fn begin(&self) -> Result<()> {
+    fn chain(&self, layer: Layer) -> &IDXGISwapChain1 {
+        match layer {
+            Layer::Base => &self.swap,
+            Layer::Top => &self.top_swap,
+        }
+    }
+
+    pub fn begin(&self, layer: Layer) -> Result<()> {
         unsafe {
-            let surface: IDXGISurface = self.swap.GetBuffer(0)?;
+            let surface: IDXGISurface = self.chain(layer).GetBuffer(0)?;
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -142,14 +166,17 @@ impl Gfx {
         Ok(())
     }
 
-    pub fn end(&self) -> Result<()> {
+    pub fn end(&self, layer: Layer) -> Result<()> {
         unsafe {
             self.dc.EndDraw(None, None)?;
             self.dc.SetTarget(None);
-            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
-            self.dcomp.Commit()?;
+            self.chain(layer).Present(1, DXGI_PRESENT(0)).ok()?;
         }
         Ok(())
+    }
+
+    pub fn commit(&self) -> Result<()> {
+        unsafe { self.dcomp.Commit() }
     }
 
     pub fn fill_rr(&self, r: &Rect, radius: f32, color: D2D1_COLOR_F) {

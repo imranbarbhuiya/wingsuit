@@ -63,6 +63,7 @@ fn post(port: u16, token: &str, body: &str) -> Result<Option<String>, String> {
     reader.read_line(&mut status).map_err(|e| e.to_string())?;
     let code: u16 = status.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
     let mut len: Option<usize> = None;
+    let mut chunked = false;
     loop {
         let mut h = String::new();
         reader.read_line(&mut h).map_err(|e| e.to_string())?;
@@ -73,11 +74,14 @@ fn post(port: u16, token: &str, body: &str) -> Result<Option<String>, String> {
         if let Some((k, v)) = h.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 len = v.trim().parse().ok();
+            } else if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
             }
         }
     }
     let mut buf = Vec::new();
     match len {
+        _ if chunked => read_chunked(&mut reader, &mut buf)?,
         Some(n) => {
             buf.resize(n, 0);
             reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
@@ -90,5 +94,29 @@ fn post(port: u16, token: &str, body: &str) -> Result<Option<String>, String> {
         202 => Ok(None),
         200 => Ok(Some(String::from_utf8_lossy(&buf).into_owned())),
         other => Err(format!("HTTP {other}")),
+    }
+}
+
+/// Decodes an HTTP/1.1 chunked body (large replies such as screenshots arrive this way).
+fn read_chunked(reader: &mut impl BufRead, out: &mut Vec<u8>) -> Result<(), String> {
+    loop {
+        let mut size_line = String::new();
+        reader.read_line(&mut size_line).map_err(|e| e.to_string())?;
+        let size_hex = size_line.trim().split(';').next().unwrap_or("");
+        let size = usize::from_str_radix(size_hex, 16).map_err(|_| format!("bad chunk size {size_hex:?}"))?;
+        if size == 0 {
+            // Skip optional trailers up to the blank line.
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 || line.trim().is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        reader.read_exact(&mut out[start..]).map_err(|e| e.to_string())?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).map_err(|e| e.to_string())?;
     }
 }

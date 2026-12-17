@@ -818,7 +818,11 @@ impl Board {
             "items": items,
             "annotations": self.marks.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
             "status": self.status.as_ref().map(|s| json!({"text": s.text, "state": s.state})),
-            "asking": self.ask.as_ref().map(|a| a.question.clone()),
+            "asking": self.ask.as_ref().map(|a| json!({
+                "question": a.question,
+                "options": a.options,
+                "buttons": a.buttons.iter().map(|b| self.to_screen_rect(b)).collect::<Vec<_>>(),
+            })),
             "dismissed_by_user": self.dismissed,
             "visible": self.visible,
             "hide_from_capture": self.hide_from_capture,
